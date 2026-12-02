@@ -1,5 +1,6 @@
 #include "maix_ui.h"
 #include "maix_ai.h"
+#include "maix_ble.h"
 #include "maix_camera.h"
 #include "maix_comm.h"
 #include "maix_cv.h"
@@ -23,8 +24,12 @@ static const char *TAG = "maix_ui";
 
 static lv_display_t *s_disp = NULL;
 static lv_group_t *s_grp = NULL;
+static lv_indev_t *s_indev_enc = NULL; /* Top rotary wheel (GPIO 48/47 + press GPIO 2) */
+static lv_indev_t *s_indev_btn = NULL; /* 3 side buttons next to display (GPIO 3/4/5) */
 static volatile maix_app_id_t s_cur_app = MAIX_APP_LAUNCHER;
 static volatile int s_sub_mode = 0; /* Preset/submode toggled via encoder inside apps */
+static int64_t s_cam_toast_until_us = 0;
+static char s_cam_toast[48] = {0};
 
 /* Shared frame buffers in PSRAM */
 static uint16_t *s_work_320 = NULL; /* 320x240 RGB565 */
@@ -39,6 +44,11 @@ static lv_obj_t *s_img_live = NULL;
 static lv_obj_t *s_lbl_live_hud = NULL;
 static lv_obj_t *s_btn_live_act = NULL;
 static lv_obj_t *s_scr_py_list = NULL;
+static lv_obj_t *s_scr_ble = NULL;
+static lv_obj_t *s_lbl_ble_status = NULL;
+static uint32_t s_ble_ui_sig = 0xFFFFFFFF;
+static maix_ble_dev_t s_ble_ui_devs[MAIX_BLE_MAX_DEVS];
+static int s_ble_ui_dev_cnt = 0;
 static lv_obj_t *s_scr_info = NULL;
 static lv_obj_t *s_lbl_info_body = NULL;
 
@@ -64,6 +74,7 @@ const char *maix_ui_app_name(maix_app_id_t app)
     case MAIX_APP_PY_APPS:   return "Py Apps";
     case MAIX_APP_PY_LIVE:   return "MaixPy";
     case MAIX_APP_AUDIO:     return "Audio Mic";
+    case MAIX_APP_BLE:       return "Bluetooth";
     case MAIX_APP_WEB_INFO:  return "Web/Sys";
     default:                 return "Unknown";
     }
@@ -71,11 +82,16 @@ const char *maix_ui_app_name(maix_app_id_t app)
 
 static void bind_all_indevs_to_group(lv_group_t *g)
 {
+    s_indev_enc = bsp_display_get_input_dev();
+    s_indev_btn = NULL;
     lv_indev_t *indev = lv_indev_get_next(NULL);
     while (indev) {
         lv_indev_type_t tp = lv_indev_get_type(indev);
         if (tp == LV_INDEV_TYPE_ENCODER || tp == LV_INDEV_TYPE_KEYPAD) {
             lv_indev_set_group(indev, g);
+            if (indev != s_indev_enc && !s_indev_btn) {
+                s_indev_btn = indev;
+            }
         }
         indev = lv_indev_get_next(indev);
     }
@@ -117,11 +133,25 @@ static void on_launcher_item_click(lv_event_t *e)
 static void on_live_action_click(lv_event_t *e)
 {
     (void)e;
+    lv_indev_t *act_indev = lv_indev_active();
     maix_app_id_t app = s_cur_app;
     if (app == MAIX_APP_CAMERA) {
-        char path[96] = {0};
-        if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
-            snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "Saved photo!");
+        if (act_indev && act_indev == s_indev_btn) {
+            /* Top side button next to display (GPIO 3): cycle Flash-LED OFF -> 100% -> 60% -> 30% */
+            int pct = maix_hw_cycle_led_pct();
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: %s%d%s",
+                     pct == 0 ? "OFF" : "", pct > 0 ? pct : 0, pct > 0 ? "%" : "");
+            if (pct == 0) snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: OFF");
+            s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+        } else {
+            /* Top wheel press (GPIO 2): capture photo */
+            char path[96] = {0};
+            if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved photo!");
+            } else {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Snap failed");
+            }
+            s_cam_toast_until_us = esp_timer_get_time() + 1500000LL;
         }
     } else if (app == MAIX_APP_BLOBS) {
         s_sub_mode = (s_sub_mode + 1) & 3;
@@ -138,17 +168,37 @@ static void on_live_action_click(lv_event_t *e)
         maix_py_stop();
         maix_ui_set_app(MAIX_APP_LAUNCHER);
     } else {
-        maix_hw_set_led(!maix_hw_get_led());
+        maix_hw_cycle_led_pct();
     }
+    if (s_grp) lv_group_set_editing(s_grp, true);
 }
 
 static void on_live_key(lv_event_t *e)
 {
     uint32_t key = lv_event_get_key(e);
+    lv_indev_t *act_indev = lv_indev_active();
+
     if (s_cur_app == MAIX_APP_CAMERA) {
-        float z = maix_cam_get_zoom();
-        if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_set_zoom(z + 0.25f);
-        else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_set_zoom(z - 0.25f);
+        if (act_indev && act_indev == s_indev_btn) {
+            if (key == LV_KEY_LEFT) {
+                /* Middle side button (GPIO 4): toggle neighbor-pixel XOR contrast */
+                bool nx = !maix_cam_get_xor_contrast();
+                maix_cam_set_xor_contrast(nx);
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "XOR Contrast: %s", nx ? "ON" : "OFF");
+                s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+            } else if (key == LV_KEY_RIGHT) {
+                /* Lower side button (GPIO 5): cycle 2-step AI resolution enhancement on zoom (OFF -> FAST -> HQ) */
+                maix_cam_sr_mode_t m = (maix_cam_sr_mode_t)((maix_cam_get_sr_mode() + 1) % MAIX_CAM_SR_COUNT);
+                maix_cam_set_sr_mode(m);
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "AI Zoom SR: %s", maix_cam_sr_mode_name(m));
+                s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+            }
+        } else {
+            /* Top wheel rotation (GPIO 48/47): digital zoom 1.0x .. 6.0x */
+            float z = maix_cam_get_zoom();
+            if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_set_zoom(z + 0.25f);
+            else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_set_zoom(z - 0.25f);
+        }
     } else if (s_cur_app == MAIX_APP_BLOBS) {
         if (key == LV_KEY_RIGHT || key == LV_KEY_UP) s_sub_mode = (s_sub_mode + 1) & 3;
         else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) s_sub_mode = (s_sub_mode + 3) & 3;
@@ -171,11 +221,127 @@ static void on_script_click(lv_event_t *e)
     }
 }
 
+static void on_ble_action_click(lv_event_t *e)
+{
+    int act = (int)(intptr_t)lv_event_get_user_data(e);
+    if (act == -1) {
+        maix_ble_scan_stop();
+        maix_ui_set_app(MAIX_APP_LAUNCHER);
+    } else if (act == -2) {
+        maix_ble_scan_start(8000);
+        s_ble_ui_sig = 0xFFFFFFFF;
+    } else if (act == -3) {
+        maix_ble_disconnect();
+        s_ble_ui_sig = 0xFFFFFFFF;
+    } else if (act == -4) {
+        maix_ble_volume_step(+1);
+    } else if (act == -5) {
+        maix_ble_volume_step(-1);
+    } else if (act == -6) {
+        maix_ble_toggle_mute();
+    } else if (act >= 0 && act < s_ble_ui_dev_cnt) {
+        maix_ble_connect(s_ble_ui_devs[act].addr_str, s_ble_ui_devs[act].addr_type);
+        s_ble_ui_sig = 0xFFFFFFFF;
+    }
+}
+
+static void populate_ble_screen(void)
+{
+    if (s_scr_ble) {
+        lv_obj_delete(s_scr_ble);
+        s_scr_ble = NULL;
+        s_lbl_ble_status = NULL;
+    }
+    s_scr_ble = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_scr_ble, lv_color_hex(0x0B1020), 0);
+    lv_obj_set_style_pad_all(s_scr_ble, 6, 0);
+    lv_obj_set_style_pad_row(s_scr_ble, 5, 0);
+    lv_obj_set_flex_flow(s_scr_ble, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *hdr = lv_label_create(s_scr_ble);
+    lv_label_set_text(hdr, "Bluetooth LE (C6)");
+    lv_obj_set_style_text_color(hdr, lv_color_hex(0x38BDF8), 0);
+    lv_obj_set_style_text_font(hdr, &lv_font_montserrat_16, 0);
+
+    s_lbl_ble_status = lv_label_create(s_scr_ble);
+    lv_obj_set_width(s_lbl_ble_status, 224);
+    lv_obj_set_style_text_color(s_lbl_ble_status, lv_color_hex(0xE2E8F0), 0);
+    lv_obj_set_style_text_font(s_lbl_ble_status, &lv_font_montserrat_12, 0);
+
+    maix_ble_status_t bst;
+    maix_ble_get_status(&bst);
+    char sbuf[160];
+    snprintf(sbuf, sizeof(sbuf), "%s\nNote: C6 is BLE-only (no Classic A2DP)", bst.status);
+    lv_label_set_text(s_lbl_ble_status, sbuf);
+
+    /* Scan button */
+    lv_obj_t *bscan = lv_button_create(s_scr_ble);
+    lv_obj_set_width(bscan, 224);
+    style_btn(bscan, bst.scanning ? 0x155E75 : 0x0F766E);
+    lv_obj_t *lscan = lv_label_create(bscan);
+    lv_label_set_text(lscan, bst.scanning ? "Scanning BLE..." : "Scan BLE Devices");
+    lv_obj_set_style_text_color(lscan, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_add_event_cb(bscan, on_ble_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)-2);
+
+    if (bst.connected) {
+        if (bst.has_vcs) {
+            static const char *vlbls[3] = {"Vol + (LEA VCS)", "Vol - (LEA VCS)", "Mute Toggle (VCS)"};
+            static const int vacts[3] = {-4, -5, -6};
+            for (int i = 0; i < 3; i++) {
+                lv_obj_t *vb = lv_button_create(s_scr_ble);
+                lv_obj_set_width(vb, 224);
+                style_btn(vb, 0x1E3A5F);
+                lv_obj_t *vl = lv_label_create(vb);
+                lv_label_set_text(vl, vlbls[i]);
+                lv_obj_set_style_text_color(vl, lv_color_hex(0xFFFFFF), 0);
+                lv_obj_add_event_cb(vb, on_ble_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)vacts[i]);
+            }
+        }
+        lv_obj_t *bdisc = lv_button_create(s_scr_ble);
+        lv_obj_set_width(bdisc, 224);
+        style_btn(bdisc, 0x7F1D1D);
+        lv_obj_t *ldisc = lv_label_create(bdisc);
+        char dbuf[48];
+        snprintf(dbuf, sizeof(dbuf), "Disconnect %.20s", bst.peer_name[0] ? bst.peer_name : bst.peer_addr);
+        lv_label_set_text(ldisc, dbuf);
+        lv_obj_set_style_text_color(ldisc, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_add_event_cb(bdisc, on_ble_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)-3);
+    }
+
+    s_ble_ui_dev_cnt = maix_ble_get_devices(s_ble_ui_devs, MAIX_BLE_MAX_DEVS);
+    int show = s_ble_ui_dev_cnt < 10 ? s_ble_ui_dev_cnt : 10;
+    for (int i = 0; i < show; i++) {
+        lv_obj_t *btn = lv_button_create(s_scr_ble);
+        lv_obj_set_width(btn, 224);
+        style_btn(btn, s_ble_ui_devs[i].is_le_audio ? 0x1E4D5C : 0x1E293B);
+        lv_obj_t *lbl = lv_label_create(btn);
+        char line[64];
+        snprintf(line, sizeof(line), "%s%.18s (%ddB)",
+                 s_ble_ui_devs[i].is_le_audio ? "[LEA] " : (s_ble_ui_devs[i].is_hid ? "[HID] " : ""),
+                 s_ble_ui_devs[i].name, (int)s_ble_ui_devs[i].rssi);
+        lv_label_set_text(lbl, line);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+        lv_obj_add_event_cb(btn, on_ble_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+
+    lv_obj_t *back = lv_button_create(s_scr_ble);
+    lv_obj_set_width(back, 224);
+    style_btn(back, 0x3D2645);
+    lv_obj_t *bl = lv_label_create(back);
+    lv_label_set_text(bl, "< Back to Launcher");
+    lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_add_event_cb(back, on_ble_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
+
+    s_ble_ui_sig = ((uint32_t)bst.connected << 24) | ((uint32_t)bst.scanning << 23) |
+                   ((uint32_t)bst.has_vcs << 22) | (uint32_t)(s_ble_ui_dev_cnt & 0xFFFF);
+}
+
 static void on_info_action_click(lv_event_t *e)
 {
     int act = (int)(intptr_t)lv_event_get_user_data(e);
     if (act == 0) {
-        maix_hw_set_led(!maix_hw_get_led());
+        maix_hw_cycle_led_pct();
     } else if (act == 1) {
         int b = maix_hw_get_brightness() + 20;
         if (b > 100) b = 20;
@@ -227,6 +393,7 @@ static void build_launcher_screen(void)
         {"Line / Edge",   "Follower / Sobel / Mot", MAIX_APP_LINE_EDGE, 0x2B4162},
         {"Py Apps",       "Run MaixPy v4 Scripts",  MAIX_APP_PY_APPS,   0x1E4620},
         {"Audio Mic",     "PDM VU + WAV Recorder",  MAIX_APP_AUDIO,     0x513252},
+        {"Bluetooth LE",  "C6 BLE Scan / Pair / LEA", MAIX_APP_BLE,     0x1A365D},
         {"Web IDE / Sys", "Wi-Fi 6 IP / LED / Bat", MAIX_APP_WEB_INFO,  0x243447},
     };
 
@@ -263,8 +430,9 @@ static void build_live_screen(void)
     lv_obj_set_pos(s_img_live, 0, 0);
     lv_image_set_src(s_img_live, &s_cam_img_dsc);
 
-    /* Focusable invisible action overlay for encoder wheel/press inside live apps */
+    /* Focusable action overlay (SCROLLABLE so LVGL 9 encoder editing mode delivers LEFT/RIGHT keys!) */
     s_btn_live_act = lv_button_create(s_scr_live);
+    lv_obj_add_flag(s_btn_live_act, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(s_btn_live_act, 240, 24);
     lv_obj_set_pos(s_btn_live_act, 0, 216);
     lv_obj_set_style_bg_color(s_btn_live_act, lv_color_hex(0x000000), 0);
@@ -371,13 +539,21 @@ static void apply_screen_switch_locked(maix_app_id_t target)
     s_sub_mode = 0;
 
     if (target == MAIX_APP_LAUNCHER) {
+        lv_group_set_editing(s_grp, false);
         lv_screen_load(s_scr_launcher);
         clear_and_repopulate_group((lv_obj_t *)lv_obj_get_user_data(s_scr_launcher));
     } else if (target == MAIX_APP_PY_APPS) {
+        lv_group_set_editing(s_grp, false);
         populate_py_list_screen();
         lv_screen_load(s_scr_py_list);
         clear_and_repopulate_group(s_scr_py_list);
+    } else if (target == MAIX_APP_BLE) {
+        lv_group_set_editing(s_grp, false);
+        populate_ble_screen();
+        lv_screen_load(s_scr_ble);
+        clear_and_repopulate_group(s_scr_ble);
     } else if (target == MAIX_APP_WEB_INFO) {
+        lv_group_set_editing(s_grp, false);
         lv_screen_load(s_scr_info);
         clear_and_repopulate_group(s_scr_info);
     } else {
@@ -385,6 +561,8 @@ static void apply_screen_switch_locked(maix_app_id_t target)
         lv_group_remove_all_objs(s_grp);
         lv_group_add_obj(s_grp, s_btn_live_act);
         lv_group_focus_obj(s_btn_live_act);
+        /* Enter LVGL encoder edit mode so top wheel & side buttons fire LV_EVENT_KEY directly */
+        lv_group_set_editing(s_grp, true);
         snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s | BTN1=Back", maix_ui_app_name(target));
         lv_label_set_text(s_lbl_live_hud, s_live_hud_txt);
     }
@@ -407,6 +585,36 @@ static void ui_timer_cb(lv_timer_t *t)
                  wst.sta_connected ? wst.sta_ip : (wst.ap_active ? "192.168.4.1" : "NoWiFi"),
                  bp >= 0 ? bp : 100);
         lv_label_set_text(s_lbl_status_top, buf);
+    } else if (s_cur_app == MAIX_APP_BLE && s_lbl_ble_status) {
+        maix_ble_status_t bst;
+        maix_ble_get_status(&bst);
+        uint32_t sig = ((uint32_t)bst.connected << 24) | ((uint32_t)bst.scanning << 23) |
+                       ((uint32_t)bst.has_vcs << 22) | (uint32_t)(bst.scan_count & 0xFFFF);
+        if (sig != s_ble_ui_sig) {
+            populate_ble_screen();
+            lv_screen_load(s_scr_ble);
+            clear_and_repopulate_group(s_scr_ble);
+        } else {
+            char sbuf[180];
+            if (bst.connected) {
+                snprintf(sbuf, sizeof(sbuf),
+                         "%s (%ddBm)\nBat:%d%% Vol:%s%d%s\nSvc:%d %s%s%s",
+                         bst.peer_name[0] ? bst.peer_name : bst.peer_addr,
+                         (int)bst.peer_rssi,
+                         bst.battery_pct >= 0 ? bst.battery_pct : 0,
+                         bst.vcs_mute ? "MUTE/" : "",
+                         bst.vcs_volume >= 0 ? (bst.vcs_volume * 100 / 255) : -1,
+                         bst.vcs_volume >= 0 ? "%" : "",
+                         bst.service_count,
+                         (bst.has_pacs || bst.has_ascs) ? "[LEA] " : "",
+                         bst.has_vcs ? "[VCS] " : "",
+                         bst.bonded ? "[BOND]" : "");
+            } else {
+                snprintf(sbuf, sizeof(sbuf), "%s\nMAC: %s\n(C6 BLE 5.3 only)",
+                         bst.status, bst.own_addr[0] ? bst.own_addr : "--");
+            }
+            lv_label_set_text(s_lbl_ble_status, sbuf);
+        }
     } else if (s_cur_app == MAIX_APP_WEB_INFO && s_lbl_info_body) {
         maix_wifi_status_t wst;
         maix_wifi_get_status(&wst);
@@ -419,14 +627,14 @@ static void ui_timer_cb(lv_timer_t *t)
                  "MJPEG  : :81/stream  Comm: :5555\n"
                  "Camera : %s (%.1f fps)\n"
                  "PSRAM  : %lu KB  Bat: %dmV\n"
-                 "SD Card: %s  LED: %s  BL: %d%%",
+                 "SD Card: %s  LED: %d%%  BL: %d%%",
                  maix_wifi_best_ip(),
                  wst.ap_ssid[0] ? wst.ap_ssid : "MaixP4-EYE",
                  cst.status, cst.fps,
                  (unsigned long)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                  maix_hw_battery_mv(),
                  maix_hw_sd_mounted() ? "Mounted" : "SPIFFS",
-                 maix_hw_get_led() ? "ON" : "OFF",
+                 maix_hw_get_led_pct(),
                  maix_hw_get_brightness());
         lv_label_set_text(s_lbl_info_body, buf);
     } else if (s_frame_dirty && s_img_live) {
@@ -459,7 +667,7 @@ static void vision_worker_task(void *arg)
 
     while (1) {
         maix_app_id_t app = s_cur_app;
-        if (app == MAIX_APP_LAUNCHER || app == MAIX_APP_PY_APPS || app == MAIX_APP_WEB_INFO) {
+        if (app == MAIX_APP_LAUNCHER || app == MAIX_APP_PY_APPS || app == MAIX_APP_BLE || app == MAIX_APP_WEB_INFO) {
             /* Keep background JPEG streamer alive at ~5 fps while in launcher */
             if (maix_cam_read_rgb565(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 100)) {
                 maix_cam_publish_display_frame(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
@@ -510,11 +718,25 @@ static void vision_worker_task(void *arg)
         t_last = now;
 
         if (app == MAIX_APP_CAMERA) {
+            if (maix_cam_get_xor_contrast()) {
+                maix_cv_apply_xor_contrast(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
+            }
             if (maix_cam_is_recording()) {
                 maix_draw_circle(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 56, 18, 6, MAIX_COL_RED, -1);
                 maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 68, 14, "REC", MAIX_COL_RED, 1);
             }
-            snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "CAM %.1ffps %.1fx | ENC=Snap", app_fps, maix_cam_get_zoom());
+            if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
+            } else {
+                int lpct = maix_hw_get_led_pct();
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                         "%.2fx %s%s LED:%d%% SR:%s",
+                         maix_cam_get_zoom(),
+                         maix_cam_get_xor_contrast() ? "XOR " : "",
+                         maix_cam_is_recording() ? "REC" : "",
+                         lpct,
+                         maix_cam_sr_mode_name(maix_cam_get_sr_mode()));
+            }
         } else if (app == MAIX_APP_FACE_AI) {
             maix_ai_det_t dets[8];
             float ms = 0.0f;

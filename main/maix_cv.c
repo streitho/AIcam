@@ -603,3 +603,60 @@ void maix_cv_crop_to_240(const uint16_t *src320x240, uint16_t *dst240x240)
         memcpy(dst240x240 + y * 240, src320x240 + y * 320 + 40, 240 * sizeof(uint16_t));
     }
 }
+
+static inline int clamp_i(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline int xor_boost_ch(int c, int n, int max_v)
+{
+    /* Bitwise XOR between pixel channel and 4-neighbor average, bounded by
+     * local gradient magnitude to boost micro-contrast without bit-carry banding */
+    int x = c ^ n;
+    int d = c >= n ? (c - n) : (n - c);
+    int lim = d * 3;
+    int mag = (x < lim) ? x : lim;
+    int boost = (mag + d) >> 1;
+    return c >= n ? clamp_i(c + boost, 0, max_v) : clamp_i(c - boost, 0, max_v);
+}
+
+void maix_cv_apply_xor_contrast(uint16_t *fb, int w, int h)
+{
+    if (!fb || w < 3 || h < 3 || w > 640) return;
+
+    static uint16_t prev_row[640];
+    static uint16_t curr_row[640];
+    memcpy(prev_row, fb, (size_t)w * sizeof(uint16_t));
+    memcpy(curr_row, fb + w, (size_t)w * sizeof(uint16_t));
+
+    for (int y = 1; y < h - 1; y++) {
+        const uint16_t *next_row = fb + (size_t)(y + 1) * w;
+        uint16_t *out = fb + (size_t)y * w;
+
+        for (int x = 1; x < w - 1; x++) {
+            uint16_t c = curr_row[x];
+            uint16_t l = curr_row[x - 1];
+            uint16_t r = curr_row[x + 1];
+            uint16_t u = prev_row[x];
+            uint16_t d = next_row[x];
+
+            int cr = (c >> 11) & 0x1F;
+            int cg = (c >> 5) & 0x3F;
+            int cb = c & 0x1F;
+
+            int nr = (((l >> 11) & 0x1F) + ((r >> 11) & 0x1F) + ((u >> 11) & 0x1F) + ((d >> 11) & 0x1F) + 2) >> 2;
+            int ng = (((l >> 5) & 0x3F)  + ((r >> 5) & 0x3F)  + ((u >> 5) & 0x3F)  + ((d >> 5) & 0x3F)  + 2) >> 2;
+            int nb = ((l & 0x1F)         + (r & 0x1F)         + (u & 0x1F)         + (d & 0x1F)         + 2) >> 2;
+
+            int or_ = xor_boost_ch(cr, nr, 31);
+            int og  = xor_boost_ch(cg, ng, 63);
+            int ob  = xor_boost_ch(cb, nb, 31);
+
+            out[x] = (uint16_t)((or_ << 11) | (og << 5) | ob);
+        }
+
+        memcpy(prev_row, curr_row, (size_t)w * sizeof(uint16_t));
+        memcpy(curr_row, next_row, (size_t)w * sizeof(uint16_t));
+    }
+}

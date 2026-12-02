@@ -1,5 +1,6 @@
 #include "maix_py.h"
 #include "maix_ai.h"
+#include "maix_ble.h"
 #include "maix_camera.h"
 #include "maix_comm.h"
 #include "maix_cv.h"
@@ -453,6 +454,76 @@ static bool fn_gpio_get(int argc, py_StackRef argv)
     return true;
 }
 
+static bool fn_ble_scan(int argc, py_StackRef argv)
+{
+    uint32_t ms = 8000;
+    if (argc >= 1) ms = (uint32_t)py_toint(py_arg(0));
+    py_newbool(py_retval(), maix_ble_scan_start(ms) == ESP_OK);
+    return true;
+}
+
+static bool fn_ble_devices(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_ble_dev_t devs[MAIX_BLE_MAX_DEVS];
+    int nd = maix_ble_get_devices(devs, MAIX_BLE_MAX_DEVS);
+    py_newlist(py_retval());
+    for (int i = 0; i < nd; i++) {
+        py_newlist(py_r0());
+        py_newstr(py_r1(), devs[i].name);          py_list_append(py_r0(), py_r1());
+        py_newstr(py_r1(), devs[i].addr_str);      py_list_append(py_r0(), py_r1());
+        py_newint(py_r1(), devs[i].addr_type);     py_list_append(py_r0(), py_r1());
+        py_newint(py_r1(), devs[i].rssi);          py_list_append(py_r0(), py_r1());
+        py_newbool(py_r1(), devs[i].is_le_audio);  py_list_append(py_r0(), py_r1());
+        py_list_append(py_retval(), py_r0());
+    }
+    return true;
+}
+
+static bool fn_ble_connect(int argc, py_StackRef argv)
+{
+    if (argc < 1) return ValueError("ble.connect(addr, addr_type=0)");
+    const char *addr = py_tostr(py_arg(0));
+    uint8_t atype = argc >= 2 ? (uint8_t)py_toint(py_arg(1)) : 0;
+    py_newbool(py_retval(), maix_ble_connect(addr, atype) == ESP_OK);
+    return true;
+}
+
+static bool fn_ble_disconnect(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    py_newbool(py_retval(), maix_ble_disconnect() == ESP_OK);
+    return true;
+}
+
+static bool fn_ble_status(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_ble_status_t st;
+    maix_ble_get_status(&st);
+    py_newstr(py_retval(), st.status);
+    return true;
+}
+
+static bool fn_ble_connected(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_ble_status_t st;
+    maix_ble_get_status(&st);
+    py_newbool(py_retval(), st.connected);
+    return true;
+}
+
+static bool fn_ble_volume(int argc, py_StackRef argv)
+{
+    PY_CHECK_ARGC(1);
+    int v = (int)py_toint(py_arg(0));
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    py_newbool(py_retval(), maix_ble_set_volume((uint8_t)v) == ESP_OK);
+    return true;
+}
+
 /* MaixPy v4 Python compatibility shim loaded into `maix` module */
 static const char *k_maix_bootstrap_py =
     "import _maix\n"
@@ -589,6 +660,15 @@ static const char *k_maix_bootstrap_py =
     "class _AudioMod:\n"
     "    def rms(self): return _maix.mic_rms()\n"
     "\n"
+    "class _BleMod:\n"
+    "    def scan(self, ms=8000): return _maix.ble_scan(int(ms))\n"
+    "    def devices(self): return _maix.ble_devices()\n"
+    "    def connect(self, addr, addr_type=0): return _maix.ble_connect(str(addr), int(addr_type))\n"
+    "    def disconnect(self): return _maix.ble_disconnect()\n"
+    "    def status(self): return _maix.ble_status()\n"
+    "    def is_connected(self): return _maix.ble_connected()\n"
+    "    def set_volume(self, vol): return _maix.ble_volume(int(vol))\n"
+    "\n"
     "camera = _CameraMod()\n"
     "display = _DisplayMod()\n"
     "image = _ImageMod()\n"
@@ -598,7 +678,8 @@ static const char *k_maix_bootstrap_py =
     "time = _TimeMod()\n"
     "sys = _SysMod()\n"
     "gpio = _GpioMod()\n"
-    "audio = _AudioMod()\n";
+    "audio = _AudioMod()\n"
+    "ble = _BleMod()\n";
 
 static void register_maix_modules(void)
 {
@@ -634,8 +715,15 @@ static void register_maix_modules(void)
     py_bindfunc(m, "sys_ip",       fn_sys_ip);
     py_bindfunc(m, "sys_bat",      fn_sys_bat);
     py_bindfunc(m, "sys_mem",      fn_sys_mem);
-    py_bindfunc(m, "gpio_set",     fn_gpio_set);
-    py_bindfunc(m, "gpio_get",     fn_gpio_get);
+    py_bindfunc(m, "gpio_set",      fn_gpio_set);
+    py_bindfunc(m, "gpio_get",      fn_gpio_get);
+    py_bindfunc(m, "ble_scan",      fn_ble_scan);
+    py_bindfunc(m, "ble_devices",   fn_ble_devices);
+    py_bindfunc(m, "ble_connect",   fn_ble_connect);
+    py_bindfunc(m, "ble_disconnect",fn_ble_disconnect);
+    py_bindfunc(m, "ble_status",    fn_ble_status);
+    py_bindfunc(m, "ble_connected", fn_ble_connected);
+    py_bindfunc(m, "ble_volume",    fn_ble_volume);
 
     py_GlobalRef maix_mod = py_newmodule("maix");
     if (!py_exec(k_maix_bootstrap_py, "<maix_init>", EXEC_MODE, maix_mod)) {

@@ -1,4 +1,5 @@
 #include "maix_web.h"
+#include "maix_ble.h"
 #include "maix_camera.h"
 #include "maix_comm.h"
 #include "maix_hw.h"
@@ -54,6 +55,7 @@ static const char k_index_html[] =
 "<button onclick=\"setApp('qr')\">QR</button>"
 "<button onclick=\"setApp('line')\">Line/Edge</button>"
 "<button onclick=\"setApp('audio')\">Mic</button>"
+"<button onclick=\"setApp('ble')\">BLE</button>"
 "<button onclick=\"setApp('launcher')\">Launcher</button>"
 "</div>"
 "<div class='row'>"
@@ -66,6 +68,19 @@ static const char k_index_html[] =
 "<input id='ssid' placeholder='Wi-Fi SSID' style='flex:1'>"
 "<input id='pass' type='password' placeholder='Password' style='flex:1'>"
 "<button onclick='wifiConnect()'>Connect Wi-Fi</button>"
+"</div>"
+"<div class='row' style='border-top:1px solid #24304f;padding-top:8px'>"
+"<b style='font-size:12px;color:#38bdf8'>BLE (C6)</b>"
+"<span id='bleSt' style='font-size:11px;color:#94a3b8;flex:1'>Loading...</span>"
+"<button class='pri' onclick='bleScan()'>Scan</button>"
+"<button class='red' onclick='bleDisc()'>Disc</button>"
+"</div>"
+"<div class='row'>"
+"<select id='bleDevs' style='flex:1'></select>"
+"<button onclick='bleConn()'>Pair/Conn</button>"
+"<button onclick=\"bleVol('down')\">V-</button>"
+"<button onclick=\"bleVol('mute')\">Mute</button>"
+"<button onclick=\"bleVol('up')\">V+</button>"
 "</div>"
 "</div>"
 "<div class='card'>"
@@ -107,8 +122,18 @@ static const char k_index_html[] =
 "async function recToggle(){alert(await api('/api/record','POST',''));}"
 "async function ledToggle(){await api('/api/led','POST','toggle');}"
 "async function wifiConnect(){const j=JSON.stringify({ssid:$('ssid').value,pass:$('pass').value});alert(await api('/api/wifi/connect','POST',j));}"
+"async function refreshBle(){try{const b=JSON.parse(await api('/api/ble/status'));"
+"let tags=[];if(b.has_pacs||b.has_ascs)tags.push('LEA');if(b.has_vcs)tags.push('VCS');if(b.battery_pct>=0)tags.push('Bat:'+b.battery_pct+'%');if(b.vcs_volume>=0)tags.push('Vol:'+Math.round(b.vcs_volume*100/255)+'%');"
+"$('bleSt').textContent=b.status+(tags.length?' ['+tags.join(' ')+']':'');"
+"const sel=$('bleDevs'),prev=sel.value;"
+"sel.innerHTML=(b.devices||[]).map(d=>`<option value='${d.addr}|${d.addr_type}'>${d.le_audio?'[LEA] ':''}${d.name} (${d.rssi}dB)</option>`).join('');"
+"if(prev)sel.value=prev;}catch(e){}}"
+"async function bleScan(){await api('/api/ble/scan','POST','start');refreshBle();}"
+"async function bleDisc(){await api('/api/ble/disconnect','POST','');refreshBle();}"
+"async function bleConn(){const v=$('bleDevs').value;if(!v)return;const [addr,t]=v.split('|');await api('/api/ble/connect','POST',JSON.stringify({addr,addr_type:parseInt(t)||0}));refreshBle();}"
+"async function bleVol(op){await api('/api/ble/volume','POST',JSON.stringify({op}));refreshBle();}"
 "$('code').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();runCode();}});"
-"refreshFiles();refresh();setInterval(refresh,1200);"
+"refreshFiles();refresh();refreshBle();setInterval(()=>{refresh();refreshBle();},1500);"
 "</script></body></html>";
 
 static char *read_req_body(httpd_req_t *req, size_t max_len)
@@ -147,6 +172,8 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "py_running", maix_py_is_running());
     cJSON_AddNumberToObject(root, "fps", cst.fps);
     cJSON_AddNumberToObject(root, "zoom", cst.zoom);
+    cJSON_AddStringToObject(root, "sr_mode", maix_cam_sr_mode_name(cst.sr_mode));
+    cJSON_AddBoolToObject(root, "xor_contrast", cst.xor_contrast);
     cJSON_AddBoolToObject(root, "recording", cst.recording);
     cJSON_AddNumberToObject(root, "bat_mv", maix_hw_battery_mv());
     cJSON_AddNumberToObject(root, "psram", (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -155,6 +182,7 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddStringToObject(root, "ap_ssid", wst.ap_ssid);
     cJSON_AddBoolToObject(root, "sd", maix_hw_sd_mounted());
     cJSON_AddBoolToObject(root, "led", maix_hw_get_led());
+    cJSON_AddNumberToObject(root, "led_pct", maix_hw_get_led_pct());
     cJSON_AddNumberToObject(root, "comm_clients", maix_comm_client_count());
 
     char *txt = cJSON_PrintUnformatted(root);
@@ -205,6 +233,7 @@ static esp_err_t h_app(httpd_req_t *req)
     else if (strcmp(b, "qr") == 0) maix_ui_set_app(MAIX_APP_QR);
     else if (strcmp(b, "line") == 0) maix_ui_set_app(MAIX_APP_LINE_EDGE);
     else if (strcmp(b, "audio") == 0) maix_ui_set_app(MAIX_APP_AUDIO);
+    else if (strcmp(b, "ble") == 0) maix_ui_set_app(MAIX_APP_BLE);
     else maix_ui_set_app(MAIX_APP_LAUNCHER);
     free(b);
     return httpd_resp_sendstr(req, "OK");
@@ -213,14 +242,20 @@ static esp_err_t h_app(httpd_req_t *req)
 static esp_err_t h_led(httpd_req_t *req)
 {
     char *b = read_req_body(req, 32);
-    bool target = !maix_hw_get_led();
+    int pct = -1;
     if (b) {
-        if (strcmp(b, "on") == 0 || strcmp(b, "1") == 0) target = true;
-        else if (strcmp(b, "off") == 0 || strcmp(b, "0") == 0) target = false;
+        if (strcmp(b, "on") == 0) pct = 100;
+        else if (strcmp(b, "off") == 0) pct = 0;
+        else if (strcmp(b, "toggle") == 0 || strcmp(b, "cycle") == 0) pct = maix_hw_cycle_led_pct();
+        else pct = atoi(b);
         free(b);
+    } else {
+        pct = maix_hw_cycle_led_pct();
     }
-    maix_hw_set_led(target);
-    return httpd_resp_sendstr(req, target ? "ON" : "OFF");
+    if (pct >= 0) maix_hw_set_led_pct(pct);
+    char resp[16];
+    snprintf(resp, sizeof(resp), "%d%%", maix_hw_get_led_pct());
+    return httpd_resp_sendstr(req, resp);
 }
 
 static esp_err_t h_photo(httpd_req_t *req)
@@ -365,6 +400,123 @@ static esp_err_t h_wifi_connect(httpd_req_t *req)
     return httpd_resp_sendstr(req, err == ESP_OK ? "Connecting..." : "Wi-Fi connect error");
 }
 
+static esp_err_t h_ble_status(httpd_req_t *req)
+{
+    maix_ble_status_t bst;
+    maix_ble_get_status(&bst);
+    maix_ble_dev_t devs[MAIX_BLE_MAX_DEVS];
+    int nd = maix_ble_get_devices(devs, MAIX_BLE_MAX_DEVS);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "initialized", bst.initialized);
+    cJSON_AddBoolToObject(root, "synced", bst.synced);
+    cJSON_AddBoolToObject(root, "scanning", bst.scanning);
+    cJSON_AddBoolToObject(root, "connecting", bst.connecting);
+    cJSON_AddBoolToObject(root, "connected", bst.connected);
+    cJSON_AddBoolToObject(root, "encrypted", bst.encrypted);
+    cJSON_AddBoolToObject(root, "bonded", bst.bonded);
+    cJSON_AddStringToObject(root, "own_addr", bst.own_addr);
+    cJSON_AddStringToObject(root, "status", bst.status);
+    cJSON_AddStringToObject(root, "peer_name", bst.peer_name);
+    cJSON_AddStringToObject(root, "peer_addr", bst.peer_addr);
+    cJSON_AddNumberToObject(root, "peer_rssi", bst.peer_rssi);
+    cJSON_AddNumberToObject(root, "battery_pct", bst.battery_pct);
+    cJSON_AddBoolToObject(root, "has_pacs", bst.has_pacs);
+    cJSON_AddBoolToObject(root, "has_ascs", bst.has_ascs);
+    cJSON_AddBoolToObject(root, "has_vcs", bst.has_vcs);
+    cJSON_AddBoolToObject(root, "has_mcs", bst.has_mcs);
+    cJSON_AddBoolToObject(root, "has_hid", bst.has_hid);
+    cJSON_AddNumberToObject(root, "vcs_volume", bst.vcs_volume);
+    cJSON_AddBoolToObject(root, "vcs_mute", bst.vcs_mute);
+
+    cJSON *svcs = cJSON_CreateArray();
+    for (int i = 0; i < bst.service_count; i++) {
+        cJSON_AddItemToArray(svcs, cJSON_CreateString(bst.services[i]));
+    }
+    cJSON_AddItemToObject(root, "services", svcs);
+
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < nd; i++) {
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddStringToObject(d, "name", devs[i].name);
+        cJSON_AddStringToObject(d, "addr", devs[i].addr_str);
+        cJSON_AddNumberToObject(d, "addr_type", devs[i].addr_type);
+        cJSON_AddNumberToObject(d, "rssi", devs[i].rssi);
+        cJSON_AddBoolToObject(d, "le_audio", devs[i].is_le_audio);
+        cJSON_AddBoolToObject(d, "hid", devs[i].is_hid);
+        cJSON_AddBoolToObject(d, "connectable", devs[i].connectable);
+        cJSON_AddItemToArray(arr, d);
+    }
+    cJSON_AddItemToObject(root, "devices", arr);
+
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_ble_scan(httpd_req_t *req)
+{
+    char *b = read_req_body(req, 64);
+    esp_err_t err;
+    if (b && strcmp(b, "stop") == 0) {
+        err = maix_ble_scan_stop();
+    } else {
+        err = maix_ble_scan_start(8000);
+    }
+    free(b);
+    return httpd_resp_sendstr(req, err == ESP_OK ? "OK" : "BLE scan err");
+}
+
+static esp_err_t h_ble_connect(httpd_req_t *req)
+{
+    char *body = read_req_body(req, 256);
+    if (!body) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+    cJSON *j = cJSON_Parse(body);
+    free(body);
+    if (!j) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json");
+    cJSON *addr = cJSON_GetObjectItem(j, "addr");
+    cJSON *atype = cJSON_GetObjectItem(j, "addr_type");
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    if (cJSON_IsString(addr)) {
+        err = maix_ble_connect(addr->valuestring, cJSON_IsNumber(atype) ? (uint8_t)atype->valueint : 0);
+    }
+    cJSON_Delete(j);
+    return httpd_resp_sendstr(req, err == ESP_OK ? "Connecting..." : "BLE connect err");
+}
+
+static esp_err_t h_ble_disconnect(httpd_req_t *req)
+{
+    esp_err_t err = maix_ble_disconnect();
+    return httpd_resp_sendstr(req, err == ESP_OK ? "Disconnected" : "BLE disconnect err");
+}
+
+static esp_err_t h_ble_volume(httpd_req_t *req)
+{
+    char *body = read_req_body(req, 128);
+    if (!body) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+    cJSON *j = cJSON_Parse(body);
+    free(body);
+    if (!j) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json");
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    cJSON *vol = cJSON_GetObjectItem(j, "vol");
+    cJSON *op = cJSON_GetObjectItem(j, "op");
+    if (cJSON_IsNumber(vol)) {
+        int v = vol->valueint;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        err = maix_ble_set_volume((uint8_t)v);
+    } else if (cJSON_IsString(op)) {
+        if (strcmp(op->valuestring, "up") == 0) err = maix_ble_volume_step(+1);
+        else if (strcmp(op->valuestring, "down") == 0) err = maix_ble_volume_step(-1);
+        else if (strcmp(op->valuestring, "mute") == 0) err = maix_ble_toggle_mute();
+    }
+    cJSON_Delete(j);
+    return httpd_resp_sendstr(req, err == ESP_OK ? "OK" : "VCS unsupported");
+}
+
 /* Dedicated Port 81 MJPEG Streamer */
 static esp_err_t h_mjpeg_stream(httpd_req_t *req)
 {
@@ -400,7 +552,7 @@ esp_err_t maix_web_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.ctrl_port = 32768;
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 24;
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
 
@@ -424,7 +576,12 @@ esp_err_t maix_web_start(void)
         {"/api/files",        HTTP_GET,  h_files,        NULL},
         {"/api/file",         HTTP_GET,  h_file_get,     NULL},
         {"/api/file",         HTTP_POST, h_file_post,    NULL},
-        {"/api/wifi/connect", HTTP_POST, h_wifi_connect, NULL},
+        {"/api/wifi/connect",   HTTP_POST, h_wifi_connect,   NULL},
+        {"/api/ble/status",     HTTP_GET,  h_ble_status,     NULL},
+        {"/api/ble/scan",       HTTP_POST, h_ble_scan,       NULL},
+        {"/api/ble/connect",    HTTP_POST, h_ble_connect,    NULL},
+        {"/api/ble/disconnect", HTTP_POST, h_ble_disconnect, NULL},
+        {"/api/ble/volume",     HTTP_POST, h_ble_volume,     NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(s_srv_ide, &uris[i]);

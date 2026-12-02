@@ -80,12 +80,138 @@ static esp_err_t init_hw_jpeg(void)
     return ESP_OK;
 }
 
+static inline int clamp_cam(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* Precomputed 32-phase Catmull-Rom cubic weights in Q8 (-0.5 tension) */
+static int16_t s_cubic_lut[32][4];
+static bool s_cubic_lut_ready = false;
+
+static void init_cubic_lut(void)
+{
+    if (s_cubic_lut_ready) return;
+    for (int i = 0; i < 32; i++) {
+        float t = (float)i / 32.0f;
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float w0 = -0.5f * t3 + t2 - 0.5f * t;
+        float w1 =  1.5f * t3 - 2.5f * t2 + 1.0f;
+        float w2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+        float w3 =  0.5f * t3 - 0.5f * t2;
+        s_cubic_lut[i][0] = (int16_t)lrintf(w0 * 256.0f);
+        s_cubic_lut[i][1] = (int16_t)lrintf(w1 * 256.0f);
+        s_cubic_lut[i][2] = (int16_t)lrintf(w2 * 256.0f);
+        s_cubic_lut[i][3] = (int16_t)lrintf(w3 * 256.0f);
+    }
+    s_cubic_lut_ready = true;
+}
+
+/* Step 2 HQ post-pass: edge-directed residual super-resolution with anti-ringing clamp */
+static void apply_hq_edge_residual_sr(uint16_t *fb, uint16_t w, uint16_t h)
+{
+    if (!fb || w < 3 || h < 3 || w > 640) return;
+
+    static uint16_t prev_row[640];
+    static uint16_t curr_row[640];
+    memcpy(prev_row, fb, (size_t)w * sizeof(uint16_t));
+    memcpy(curr_row, fb + w, (size_t)w * sizeof(uint16_t));
+
+    for (uint16_t y = 1; y < h - 1; y++) {
+        const uint16_t *next_row = fb + (size_t)(y + 1) * w;
+        uint16_t *out = fb + (size_t)y * w;
+
+        for (uint16_t x = 1; x < w - 1; x++) {
+            uint16_t p00 = prev_row[x - 1], p01 = prev_row[x], p02 = prev_row[x + 1];
+            uint16_t p10 = curr_row[x - 1], p11 = curr_row[x], p12 = curr_row[x + 1];
+            uint16_t p20 = next_row[x - 1], p21 = next_row[x], p22 = next_row[x + 1];
+
+            /* Fast luma approximation in 0..252 from green + red/blue */
+            int y00 = ((p00 >> 3) & 0xFC), y01 = ((p01 >> 3) & 0xFC), y02 = ((p02 >> 3) & 0xFC);
+            int y10 = ((p10 >> 3) & 0xFC), y11 = ((p11 >> 3) & 0xFC), y12 = ((p12 >> 3) & 0xFC);
+            int y20 = ((p20 >> 3) & 0xFC), y21 = ((p21 >> 3) & 0xFC), y22 = ((p22 >> 3) & 0xFC);
+
+            /* Directional gradients (horizontal, vertical, diagonals) */
+            int gh  = abs(y12 - y10);
+            int gv  = abs(y21 - y01);
+            int gd1 = abs(y22 - y00);
+            int gd2 = abs(y20 - y02);
+            int gmax = gh;
+            if (gv > gmax) gmax = gv;
+            if (gd1 > gmax) gmax = gd1;
+            if (gd2 > gmax) gmax = gd2;
+
+            /* Soft noise gate: leave flat areas clean */
+            if (gmax < 10) continue;
+
+            /* Anisotropic neighbor prediction along the dominant edge tangent */
+            int cr = (p11 >> 11) & 0x1F;
+            int cg = (p11 >> 5)  & 0x3F;
+            int cb =  p11        & 0x1F;
+
+            /* Weighted 4+4 neighbor average */
+            int lr_r = (((p10 >> 11) & 0x1F) + ((p12 >> 11) & 0x1F));
+            int ud_r = (((p01 >> 11) & 0x1F) + ((p21 >> 11) & 0x1F));
+            int lr_g = (((p10 >> 5) & 0x3F)  + ((p12 >> 5) & 0x3F));
+            int ud_g = (((p01 >> 5) & 0x3F)  + ((p21 >> 5) & 0x3F));
+            int lr_b = ((p10 & 0x1F)         + (p12 & 0x1F));
+            int ud_b = ((p01 & 0x1F)         + (p21 & 0x1F));
+
+            /* Bias prediction perpendicular to the sharpest edge to reconstruct crisp contours */
+            int pred_r, pred_g, pred_b;
+            if (gh > gv + 8) {
+                pred_r = (lr_r * 3 + ud_r + 4) >> 3;
+                pred_g = (lr_g * 3 + ud_g + 4) >> 3;
+                pred_b = (lr_b * 3 + ud_b + 4) >> 3;
+            } else if (gv > gh + 8) {
+                pred_r = (ud_r * 3 + lr_r + 4) >> 3;
+                pred_g = (ud_g * 3 + lr_g + 4) >> 3;
+                pred_b = (ud_b * 3 + lr_b + 4) >> 3;
+            } else {
+                pred_r = (lr_r + ud_r + 2) >> 2;
+                pred_g = (lr_g + ud_g + 2) >> 2;
+                pred_b = (lr_b + ud_b + 2) >> 2;
+            }
+
+            /* Adaptive residual gain (0.5x..1.0x based on gradient strength) */
+            int gain = (gmax > 48) ? 3 : 2; /* in Q2 (0.75 or 0.50) */
+            int nr = cr + (((cr - pred_r) * gain) >> 2);
+            int ng = cg + (((cg - pred_g) * gain) >> 2);
+            int nb = cb + (((cb - pred_b) * gain) >> 2);
+
+            /* Anti-ringing clamp against local 4-neighbor envelope + slight overshoot */
+            int r_lo = cr, r_hi = cr, g_lo = cg, g_hi = cg, b_lo = cb, b_hi = cb;
+            uint16_t nb4[4] = {p10, p12, p01, p21};
+            for (int k = 0; k < 4; k++) {
+                int tr = (nb4[k] >> 11) & 0x1F;
+                int tg = (nb4[k] >> 5)  & 0x3F;
+                int tb =  nb4[k]        & 0x1F;
+                if (tr < r_lo) r_lo = tr;
+                if (tr > r_hi) r_hi = tr;
+                if (tg < g_lo) g_lo = tg;
+                if (tg > g_hi) g_hi = tg;
+                if (tb < b_lo) b_lo = tb;
+                if (tb > b_hi) b_hi = tb;
+            }
+            nr = clamp_cam(nr, clamp_cam(r_lo - 2, 0, 31), clamp_cam(r_hi + 2, 0, 31));
+            ng = clamp_cam(ng, clamp_cam(g_lo - 4, 0, 63), clamp_cam(g_hi + 4, 0, 63));
+            nb = clamp_cam(nb, clamp_cam(b_lo - 2, 0, 31), clamp_cam(b_hi + 2, 0, 31));
+
+            out[x] = (uint16_t)((nr << 11) | (ng << 5) | nb);
+        }
+
+        memcpy(prev_row, curr_row, (size_t)w * sizeof(uint16_t));
+        memcpy(curr_row, next_row, (size_t)w * sizeof(uint16_t));
+    }
+}
+
 static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
                               uint16_t *dst, uint16_t dw, uint16_t dh,
-                              float zoom, bool hflip, bool vflip)
+                              float zoom, maix_cam_sr_mode_t sr_mode, bool hflip, bool vflip)
 {
     if (zoom < 1.0f) zoom = 1.0f;
-    if (zoom > 4.0f) zoom = 4.0f;
+    if (zoom > 6.0f) zoom = 6.0f;
 
     /* Aspect-preserving center crop */
     float src_aspect = (float)sw / (float)sh;
@@ -107,6 +233,127 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
     if (icw < 16) icw = 16;
     if (ich < 16) ich = 16;
 
+    /* Only activate AI resolution enhancement when actually zooming in (> 1.01x) */
+    bool enhance = (zoom > 1.01f) && (sr_mode != MAIX_CAM_SR_NONE);
+
+    if (enhance && sr_mode == MAIX_CAM_SR_HQ) {
+        /* Step 2 (HQ): 4x4 Catmull-Rom bicubic upscaling + edge-directed residual SR */
+        init_cubic_lut();
+        int32_t step_x = ((int32_t)icw << 8) / dw;
+        int32_t step_y = ((int32_t)ich << 8) / dh;
+        int32_t base_x = (int32_t)x0 << 8;
+        int32_t base_y = (int32_t)y0 << 8;
+
+        for (uint16_t y = 0; y < dh; y++) {
+            uint16_t dy = vflip ? (uint16_t)(dh - 1 - y) : y;
+            int32_t fy_fp = base_y + (int32_t)dy * step_y;
+            int sy = fy_fp >> 8;
+            int py = (fy_fp >> 3) & 31;
+            const int16_t *wy = s_cubic_lut[py];
+
+            const uint16_t *rows[4];
+            for (int j = 0; j < 4; j++) {
+                int r_idx = clamp_cam(sy + j - 1, 0, (int)sh - 1);
+                rows[j] = src + (size_t)r_idx * sw;
+            }
+            uint16_t *drow = dst + (size_t)y * dw;
+
+            for (uint16_t x = 0; x < dw; x++) {
+                uint16_t dx = hflip ? (uint16_t)(dw - 1 - x) : x;
+                int32_t fx_fp = base_x + (int32_t)dx * step_x;
+                int sx = fx_fp >> 8;
+                int px = (fx_fp >> 3) & 31;
+                const int16_t *wx = s_cubic_lut[px];
+
+                int sx_idx[4];
+                for (int i = 0; i < 4; i++) {
+                    sx_idx[i] = clamp_cam(sx + i - 1, 0, (int)sw - 1);
+                }
+
+                int acc_r = 0, acc_g = 0, acc_b = 0;
+                for (int j = 0; j < 4; j++) {
+                    const uint16_t *rptr = rows[j];
+                    int rr = 0, rg = 0, rb = 0;
+                    for (int i = 0; i < 4; i++) {
+                        uint16_t p = rptr[sx_idx[i]];
+                        int w = wx[i];
+                        rr += ((p >> 11) & 0x1F) * w;
+                        rg += ((p >> 5)  & 0x3F) * w;
+                        rb += (p         & 0x1F) * w;
+                    }
+                    int wj = wy[j];
+                    acc_r += (rr >> 8) * wj;
+                    acc_g += (rg >> 8) * wj;
+                    acc_b += (rb >> 8) * wj;
+                }
+
+                int or_ = clamp_cam((acc_r + 128) >> 8, 0, 31);
+                int og  = clamp_cam((acc_g + 128) >> 8, 0, 63);
+                int ob  = clamp_cam((acc_b + 128) >> 8, 0, 31);
+                drow[x] = (uint16_t)((or_ << 11) | (og << 5) | ob);
+            }
+        }
+        apply_hq_edge_residual_sr(dst, dw, dh);
+        return;
+    }
+
+    if (enhance && sr_mode == MAIX_CAM_SR_FAST) {
+        /* Step 1 (FAST): Fixed-point bilinear upscaling + inline 1D edge detail boost (~1ms) */
+        int32_t step_x = ((int32_t)icw << 8) / dw;
+        int32_t step_y = ((int32_t)ich << 8) / dh;
+        int32_t base_x = (int32_t)x0 << 8;
+        int32_t base_y = (int32_t)y0 << 8;
+
+        for (uint16_t y = 0; y < dh; y++) {
+            uint16_t dy = vflip ? (uint16_t)(dh - 1 - y) : y;
+            int32_t fy_fp = base_y + (int32_t)dy * step_y;
+            int sy0 = clamp_cam(fy_fp >> 8, 0, (int)sh - 1);
+            int sy1 = (sy0 + 1 < sh) ? (sy0 + 1) : sy0;
+            int wy1 = fy_fp & 0xFF;
+            int wy0 = 256 - wy1;
+
+            const uint16_t *r0 = src + (size_t)sy0 * sw;
+            const uint16_t *r1 = src + (size_t)sy1 * sw;
+            uint16_t *drow = dst + (size_t)y * dw;
+
+            int prev_r = -1, prev_g = -1, prev_b = -1;
+            for (uint16_t x = 0; x < dw; x++) {
+                uint16_t dx = hflip ? (uint16_t)(dw - 1 - x) : x;
+                int32_t fx_fp = base_x + (int32_t)dx * step_x;
+                int sx0 = clamp_cam(fx_fp >> 8, 0, (int)sw - 1);
+                int sx1 = (sx0 + 1 < sw) ? (sx0 + 1) : sx0;
+                int wx1 = fx_fp & 0xFF;
+                int wx0 = 256 - wx1;
+
+                uint16_t p00 = r0[sx0], p01 = r0[sx1];
+                uint16_t p10 = r1[sx0], p11 = r1[sx1];
+
+                int tr0 = (((p00 >> 11) & 0x1F) * wx0 + ((p01 >> 11) & 0x1F) * wx1) >> 8;
+                int tr1 = (((p10 >> 11) & 0x1F) * wx0 + ((p11 >> 11) & 0x1F) * wx1) >> 8;
+                int cr  = (tr0 * wy0 + tr1 * wy1 + 128) >> 8;
+
+                int tg0 = (((p00 >> 5) & 0x3F) * wx0 + ((p01 >> 5) & 0x3F) * wx1) >> 8;
+                int tg1 = (((p10 >> 5) & 0x3F) * wx0 + ((p11 >> 5) & 0x3F) * wx1) >> 8;
+                int cg  = (tg0 * wy0 + tg1 * wy1 + 128) >> 8;
+
+                int tb0 = ((p00 & 0x1F) * wx0 + (p01 & 0x1F) * wx1) >> 8;
+                int tb1 = ((p10 & 0x1F) * wx0 + (p11 & 0x1F) * wx1) >> 8;
+                int cb  = (tb0 * wy0 + tb1 * wy1 + 128) >> 8;
+
+                int or_ = cr, og = cg, ob = cb;
+                if (prev_r >= 0) {
+                    or_ = clamp_cam(cr + ((cr - prev_r) >> 2), 0, 31);
+                    og  = clamp_cam(cg + ((cg - prev_g) >> 2), 0, 63);
+                    ob  = clamp_cam(cb + ((cb - prev_b) >> 2), 0, 31);
+                }
+                prev_r = cr; prev_g = cg; prev_b = cb;
+                drow[x] = (uint16_t)((or_ << 11) | (og << 5) | ob);
+            }
+        }
+        return;
+    }
+
+    /* Default (NONE): fast nearest-neighbor crop/scale */
     for (uint16_t y = 0; y < dh; y++) {
         uint16_t dy = vflip ? (uint16_t)(dh - 1 - y) : y;
         int sy = y0 + (int)(((uint32_t)dy * (uint32_t)ich) / dh);
@@ -249,7 +496,7 @@ static void cam_capture_task(void *arg)
             xSemaphoreTake(s_frame_lock, portMAX_DELAY);
             crop_scale_rgb565((const uint16_t *)bufs[b.index], sw, sh,
                               s_raw_frame, MAIX_CAM_W, MAIX_CAM_H,
-                              s_st.zoom, s_st.hflip, s_st.vflip);
+                              s_st.zoom, s_st.sr_mode, s_st.hflip, s_st.vflip);
             s_raw_seq++;
             s_st.frame_count++;
             xSemaphoreGive(s_frame_lock);
@@ -293,11 +540,31 @@ void maix_cam_get_status(maix_cam_status_t *out)
 void maix_cam_set_zoom(float zoom)
 {
     if (zoom < 1.0f) zoom = 1.0f;
-    if (zoom > 4.0f) zoom = 4.0f;
+    if (zoom > 6.0f) zoom = 6.0f;
     s_st.zoom = zoom;
 }
 
 float maix_cam_get_zoom(void) { return s_st.zoom; }
+
+void maix_cam_set_sr_mode(maix_cam_sr_mode_t mode)
+{
+    if (mode >= MAIX_CAM_SR_COUNT) mode = MAIX_CAM_SR_NONE;
+    s_st.sr_mode = mode;
+}
+
+maix_cam_sr_mode_t maix_cam_get_sr_mode(void) { return s_st.sr_mode; }
+
+const char *maix_cam_sr_mode_name(maix_cam_sr_mode_t mode)
+{
+    switch (mode) {
+    case MAIX_CAM_SR_FAST: return "FAST";
+    case MAIX_CAM_SR_HQ:   return "HQ";
+    default:               return "OFF";
+    }
+}
+
+void maix_cam_set_xor_contrast(bool enable) { s_st.xor_contrast = enable; }
+bool maix_cam_get_xor_contrast(void) { return s_st.xor_contrast; }
 
 void maix_cam_set_flip(bool hflip, bool vflip)
 {
@@ -316,7 +583,7 @@ bool maix_cam_read_rgb565(uint16_t *dst, uint16_t w, uint16_t h, uint32_t timeou
     if (w == MAIX_CAM_W && h == MAIX_CAM_H) {
         memcpy(dst, s_raw_frame, (size_t)w * h * 2);
     } else {
-        crop_scale_rgb565(s_raw_frame, MAIX_CAM_W, MAIX_CAM_H, dst, w, h, 1.0f, false, false);
+        crop_scale_rgb565(s_raw_frame, MAIX_CAM_W, MAIX_CAM_H, dst, w, h, 1.0f, MAIX_CAM_SR_NONE, false, false);
     }
     xSemaphoreGive(s_frame_lock);
     return s_raw_seq > 0;

@@ -12,6 +12,13 @@ extern "C" {
 #define MAIX_CAM_W  320
 #define MAIX_CAM_H  240
 
+typedef enum {
+    MAIX_CAM_SR_NONE = 0, /* Default: standard nearest-neighbor crop/scale */
+    MAIX_CAM_SR_FAST = 1, /* Step 1: fast bilinear + inline detail boost (near-zero cost) */
+    MAIX_CAM_SR_HQ   = 2, /* Step 2: Catmull-Rom bicubic + edge-directed residual AI SR */
+    MAIX_CAM_SR_COUNT
+} maix_cam_sr_mode_t;
+
 typedef struct {
     bool initialized;
     bool streaming;
@@ -19,7 +26,9 @@ typedef struct {
     uint16_t sensor_w;
     uint16_t sensor_h;
     float fps;
-    float zoom;         /* 1.0 .. 4.0 */
+    float zoom;                 /* 1.0 .. 6.0 */
+    maix_cam_sr_mode_t sr_mode; /* 0=OFF, 1=FAST, 2=HQ */
+    bool xor_contrast;          /* Neighbor-pixel XOR contrast enhancement */
     bool hflip;
     bool vflip;
     uint32_t frame_count;
@@ -34,6 +43,11 @@ void maix_cam_get_status(maix_cam_status_t *out);
 
 void maix_cam_set_zoom(float zoom);
 float maix_cam_get_zoom(void);
+void maix_cam_set_sr_mode(maix_cam_sr_mode_t mode);
+maix_cam_sr_mode_t maix_cam_get_sr_mode(void);
+const char *maix_cam_sr_mode_name(maix_cam_sr_mode_t mode);
+void maix_cam_set_xor_contrast(bool enable);
+bool maix_cam_get_xor_contrast(void);
 void maix_cam_set_flip(bool hflip, bool vflip);
 
 /* Capture latest 320x240 RGB565 frame into dst (must be >= 320*240*2 bytes).

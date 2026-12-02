@@ -93,6 +93,9 @@ void maix_cv_get_statistics(const uint16_t *fb, int w, int h, maix_stats_t *out)
 /* Fast center-crop 320x240 -> 240x240 for ST7789 square LCD */
 void maix_cv_crop_to_240(const uint16_t *src320x240, uint16_t *dst240x240);
 
+/* Neighbor-pixel XOR contrast enhancement (in-place on RGB565 frame) */
+void maix_cv_apply_xor_contrast(uint16_t *fb, int w, int h);
+
 #ifdef __cplusplus
 }
 #endif

@@ -39,6 +39,9 @@ int maix_hw_get_brightness(void);
 
 esp_err_t maix_hw_set_led(bool on);
 bool maix_hw_get_led(void);
+esp_err_t maix_hw_set_led_pct(int percent);
+int maix_hw_get_led_pct(void);
+int maix_hw_cycle_led_pct(void);
 
 int maix_hw_battery_mv(void);
 int maix_hw_battery_pct(void);

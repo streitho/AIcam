@@ -3,6 +3,7 @@ idf_component_register(
         "main.c"
         "maix_hw.c"
         "maix_wifi.c"
+        "maix_ble.c"
         "maix_comm.c"
         "maix_camera.c"
         "maix_cv.c"

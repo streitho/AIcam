@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 
 #include "bsp/esp32_p4_eye.h"
+#include "driver/ledc.h"
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -24,8 +25,9 @@ static const char *TAG = "maix_hw";
 static bool s_sd_mounted = false;
 static bool s_spiffs_mounted = false;
 static bool s_led_on = false;
+static int s_led_pct = 0;
+static bool s_led_pwm_ready = false;
 static int s_brightness = 90;
-static led_indicator_handle_t s_led_handle = NULL;
 static esp_codec_dev_handle_t s_mic_dev = NULL;
 static bool s_mic_opened = false;
 static bool s_bat_inited = false;
@@ -165,10 +167,26 @@ esp_err_t maix_hw_init(lv_display_t **out_disp)
     bsp_display_brightness_set(s_brightness);
     if (out_disp) *out_disp = disp;
 
-    /* Fill LED */
-    int led_cnt = 0;
-    if (bsp_led_indicator_create(&s_led_handle, &led_cnt, 1) == ESP_OK && led_cnt > 0) {
-        bsp_led_set(s_led_handle, false);
+    /* Flash / Fill LED on GPIO 23 via LEDC hardware PWM (Timer 0, Ch 2 — LCD BL uses Timer 1, Ch 1) */
+    const ledc_timer_config_t flash_timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    const ledc_channel_config_t flash_ch = {
+        .gpio_num = BSP_LED_1_IO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_2,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    if (ledc_timer_config(&flash_timer) == ESP_OK && ledc_channel_config(&flash_ch) == ESP_OK) {
+        s_led_pwm_ready = true;
+        maix_hw_set_led_pct(0);
     }
 
     /* Button 1 (GPIO 35) -> Back / Menu / Capture */
@@ -203,14 +221,39 @@ esp_err_t maix_hw_set_brightness(int percent)
 
 int maix_hw_get_brightness(void) { return s_brightness; }
 
-esp_err_t maix_hw_set_led(bool on)
+esp_err_t maix_hw_set_led_pct(int percent)
 {
-    s_led_on = on;
-    s_cfg.led_on = on;
-    if (s_led_handle) {
-        return bsp_led_set(s_led_handle, on);
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    s_led_pct = percent;
+    s_led_on = (percent > 0);
+    s_cfg.led_on = s_led_on;
+    if (s_led_pwm_ready) {
+        uint32_t duty = (uint32_t)((1023 * percent) / 100);
+        esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, duty);
+        if (err == ESP_OK) err = ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2);
+        return err;
     }
     return ESP_OK;
+}
+
+int maix_hw_get_led_pct(void) { return s_led_pct; }
+
+int maix_hw_cycle_led_pct(void)
+{
+    /* OFF -> 100% -> 60% -> 30% -> OFF */
+    int next = 0;
+    if (s_led_pct == 0)       next = 100;
+    else if (s_led_pct >= 80) next = 60;
+    else if (s_led_pct >= 45) next = 30;
+    else                      next = 0;
+    maix_hw_set_led_pct(next);
+    return next;
+}
+
+esp_err_t maix_hw_set_led(bool on)
+{
+    return maix_hw_set_led_pct(on ? 100 : 0);
 }
 
 bool maix_hw_get_led(void) { return s_led_on; }

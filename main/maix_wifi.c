@@ -1,4 +1,5 @@
 #include "maix_wifi.h"
+#include "maix_ble.h"
 #include "maix_hw.h"
 
 #include <stdio.h>
@@ -93,6 +94,7 @@ static void wifi_init_task(void *arg)
         xSemaphoreTake(s_lock, portMAX_DELAY);
         snprintf(s_st.status, sizeof(s_st.status), "Wi-Fi init failed (%s)", esp_err_to_name(err));
         xSemaphoreGive(s_lock);
+        maix_ble_start_async();
         vTaskDelete(NULL);
         return;
     }
@@ -142,6 +144,7 @@ static void wifi_init_task(void *arg)
     xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "Wi-Fi 6 APSTA ready: SoftAP=%s (192.168.4.1), STA=%s", mcfg->ap_ssid,
              mcfg->wifi_ssid[0] ? mcfg->wifi_ssid : "<none>");
+    maix_ble_start_async();
     vTaskDelete(NULL);
 }
 

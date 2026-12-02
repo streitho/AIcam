@@ -19,6 +19,7 @@ typedef enum {
     MAIX_APP_PY_APPS,
     MAIX_APP_PY_LIVE,
     MAIX_APP_AUDIO,
+    MAIX_APP_BLE,
     MAIX_APP_WEB_INFO,
     MAIX_APP_COUNT
 } maix_app_id_t;
