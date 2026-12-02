@@ -1,0 +1,22 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "maix_hw.c"
+        "maix_wifi.c"
+        "maix_comm.c"
+        "maix_camera.c"
+        "maix_cv.c"
+        "maix_ai.cpp"
+        "maix_py.c"
+        "maix_ui.c"
+        "maix_web.c"
+        "pocketpy.c"
+    INCLUDE_DIRS "."
+)
+
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation -Wno-stringop-truncation)
+
+set_source_files_properties(
+    "pocketpy.c"
+    PROPERTIES COMPILE_OPTIONS "-Wno-error;-Wno-char-subscripts;-Wno-parentheses;-Wno-unused-function;-Wno-unused-variable;-Wno-maybe-uninitialized;-Wno-format;-Wno-implicit-fallthrough"
+)
