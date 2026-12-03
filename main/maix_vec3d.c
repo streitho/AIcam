@@ -25,8 +25,15 @@ static const char *TAG = "maix_vec3d";
 #define W1   80
 #define H1   60
 
-#define GRID_COLS 8
-#define GRID_ROWS 6
+#define GRID_COLS 32
+#define GRID_ROWS 24
+#define HASH_COLS 16
+#define HASH_ROWS 12
+
+typedef struct {
+    int16_t x, y;
+    float score;
+} vec3d_cand_t;
 
 typedef struct {
     uint8_t *y_curr;    /* W0*H0 */
@@ -37,6 +44,17 @@ typedef struct {
     uint8_t *pyr_prev;  /* W1*H1 */
     int16_t *lap_buf;   /* W0*H0 2nd derivative */
     uint8_t *edge_map;  /* W0*H0 1 = 2nd-deriv zero-crossing line */
+    /* PSRAM scratch buffers for up to 1024 nodes (keeps task stacks tiny) */
+    maix_vec3d_node_t *nodes;
+    maix_vec3d_edge_t *edges;
+    vec3d_cand_t *cands;    /* up to 2048 candidates */
+    float *speeds;          /* MAX_NODES */
+    int *proj_sx;           /* MAX_NODES */
+    int *proj_sy;           /* MAX_NODES */
+    float *proj_rz;         /* MAX_NODES */
+    uint8_t *proj_vis;      /* MAX_NODES */
+    int16_t *hash_head;     /* HASH_COLS*HASH_ROWS */
+    int16_t *hash_next;     /* MAX_NODES */
 } vec3d_work_t;
 
 static vec3d_work_t s_wk = {0};
@@ -44,11 +62,12 @@ static SemaphoreHandle_t s_lock = NULL;
 static bool s_inited = false;
 static bool s_have_prev = false;
 
-static maix_vec3d_node_t s_nodes[MAIX_VEC3D_MAX_NODES];
-static maix_vec3d_edge_t s_edges[MAIX_VEC3D_MAX_EDGES];
 static int s_node_cnt = 0;
 static int s_edge_cnt = 0;
 static uint16_t s_next_id = 1;
+static const int k_node_steps[] = {16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024};
+static const int k_node_step_count = (int)(sizeof(k_node_steps) / sizeof(k_node_steps[0]));
+static int s_target_step_idx = 3; /* Default -> 48 nodes */
 static int s_target_nodes = 48;
 static uint32_t s_save_idx = 0;
 
@@ -307,86 +326,122 @@ static void sample_node_color(const uint16_t *fb320, float u, float v, uint8_t *
     *b = (uint8_t)((p << 3) & 0xF8);
 }
 
+static int cand_cmp_desc(const void *a, const void *b)
+{
+    float sa = ((const vec3d_cand_t *)a)->score;
+    float sb = ((const vec3d_cand_t *)b)->score;
+    return (sb > sa) - (sb < sa);
+}
+
 static void seed_top_n_crossing_nodes(const uint16_t *fb320)
 {
     int target = clamp_i(s_target_nodes, 16, MAIX_VEC3D_MAX_NODES);
-    if (s_node_cnt >= target) return;
+    if (s_node_cnt >= target || !s_wk.nodes || !s_wk.cands) return;
 
-    /* Spatial grid bucketing (8x6) so features spread cleanly across the entire view */
-    const int cw = W0 / GRID_COLS;
-    const int ch = H0 / GRID_ROWS;
-    typedef struct { int x, y; float score; } cand_t;
-    cand_t best_cell[GRID_COLS * GRID_ROWS];
+    /* High-resolution 32x24 spatial grid (768 cells, up to 2 peaks/cell -> supports N=1024 cleanly) */
+    const int cw = W0 / GRID_COLS; /* 5 px */
+    const int ch = H0 / GRID_ROWS; /* 5 px */
+    const int max_cands = 2048;
     int cand_cnt = 0;
+    const float score_floor = (target > 256) ? 18000.0f : ((target > 96) ? 40000.0f : 80000.0f);
+    const int stride = (target > 256) ? 1 : 2;
 
-    for (int gy = 0; gy < GRID_ROWS; gy++) {
-        for (int gx = 0; gx < GRID_COLS; gx++) {
-            int x0 = gx * cw + 4;
-            int y0 = gy * ch + 4;
-            int x1 = (gx + 1) * cw - 4;
-            int y1 = (gy + 1) * ch - 4;
-            if (x0 < 6) x0 = 6;
-            if (y0 < 6) y0 = 6;
-            if (x1 > W0 - 6) x1 = W0 - 6;
-            if (y1 > H0 - 6) y1 = H0 - 6;
+    for (int gy = 0; gy < GRID_ROWS && cand_cnt < max_cands; gy++) {
+        int y0 = gy * ch;
+        int y1 = (gy + 1) * ch;
+        if (y0 < 4) y0 = 4;
+        if (y1 > H0 - 4) y1 = H0 - 4;
 
-            float bscore = 80000.0f;
-            int bx = -1, by = -1;
-            for (int y = y0; y < y1; y += 2) {
-                for (int x = x0; x < x1; x += 2) {
+        for (int gx = 0; gx < GRID_COLS && cand_cnt < max_cands; gx++) {
+            int x0 = gx * cw;
+            int x1 = (gx + 1) * cw;
+            if (x0 < 4) x0 = 4;
+            if (x1 > W0 - 4) x1 = W0 - 4;
+
+            float b1 = score_floor, b2 = score_floor;
+            int bx1 = -1, by1 = -1, bx2 = -1, by2 = -1;
+
+            for (int y = y0; y < y1; y += stride) {
+                for (int x = x0; x < x1; x += stride) {
                     if (!s_wk.edge_map[y * W0 + x]) continue;
                     float sc = node_crossing_score(x, y);
-                    if (sc > bscore) {
-                        bscore = sc;
-                        bx = x;
-                        by = y;
+                    if (sc > b1) {
+                        b2 = b1; bx2 = bx1; by2 = by1;
+                        b1 = sc; bx1 = x;   by1 = y;
+                    } else if (target > 512 && sc > b2 && (abs(x - bx1) + abs(y - by1)) >= 2) {
+                        b2 = sc; bx2 = x; by2 = y;
                     }
                 }
             }
-            if (bx >= 0) {
-                best_cell[cand_cnt++] = (cand_t){bx, by, bscore};
+            if (bx1 >= 0 && cand_cnt < max_cands) {
+                s_wk.cands[cand_cnt++] = (vec3d_cand_t){(int16_t)bx1, (int16_t)by1, b1};
+            }
+            if (bx2 >= 0 && cand_cnt < max_cands) {
+                s_wk.cands[cand_cnt++] = (vec3d_cand_t){(int16_t)bx2, (int16_t)by2, b2};
             }
         }
     }
 
-    /* Sort candidates descending by crossing score */
-    for (int i = 0; i < cand_cnt - 1; i++) {
-        for (int j = i + 1; j < cand_cnt; j++) {
-            if (best_cell[j].score > best_cell[i].score) {
-                cand_t tmp = best_cell[i];
-                best_cell[i] = best_cell[j];
-                best_cell[j] = tmp;
-            }
-        }
+    if (cand_cnt > 1) {
+        qsort(s_wk.cands, (size_t)cand_cnt, sizeof(vec3d_cand_t), cand_cmp_desc);
     }
 
-    const float min_dist2 = 16.0f * 16.0f; /* Min 16px separation in 320x240 coords */
+    /* Adaptive minimum spacing so N=16..64 spreads wide while N=512..1024 packs richly */
+    float min_sep = (target > 512) ? 4.5f : ((target > 256) ? 6.5f : ((target > 96) ? 10.0f : 16.0f));
+    float min_dist2 = min_sep * min_sep;
+
+    /* Populate spatial hash with existing nodes for O(1) spacing checks */
+    memset(s_wk.hash_head, -1, HASH_COLS * HASH_ROWS * sizeof(int16_t));
+    for (int i = 0; i < s_node_cnt; i++) {
+        int hx = clamp_i((int)(s_wk.nodes[i].u * HASH_COLS / MAIX_CAM_W), 0, HASH_COLS - 1);
+        int hy = clamp_i((int)(s_wk.nodes[i].v * HASH_ROWS / MAIX_CAM_H), 0, HASH_ROWS - 1);
+        int cell = hy * HASH_COLS + hx;
+        s_wk.hash_next[i] = s_wk.hash_head[cell];
+        s_wk.hash_head[cell] = (int16_t)i;
+    }
+
     for (int c = 0; c < cand_cnt && s_node_cnt < target; c++) {
-        float nu = (float)(best_cell[c].x * 2);
-        float nv = (float)(best_cell[c].y * 2);
+        float nu = (float)(s_wk.cands[c].x * 2);
+        float nv = (float)(s_wk.cands[c].y * 2);
+        int hx = clamp_i((int)(nu * HASH_COLS / MAIX_CAM_W), 0, HASH_COLS - 1);
+        int hy = clamp_i((int)(nv * HASH_ROWS / MAIX_CAM_H), 0, HASH_ROWS - 1);
+
         bool too_close = false;
-        for (int i = 0; i < s_node_cnt; i++) {
-            float dx = s_nodes[i].u - nu;
-            float dy = s_nodes[i].v - nv;
-            if (dx * dx + dy * dy < min_dist2) {
-                too_close = true;
-                break;
+        for (int dy = -1; dy <= 1 && !too_close; dy++) {
+            int ny = hy + dy;
+            if (ny < 0 || ny >= HASH_ROWS) continue;
+            for (int dx = -1; dx <= 1 && !too_close; dx++) {
+                int nx = hx + dx;
+                if (nx < 0 || nx >= HASH_COLS) continue;
+                for (int16_t idx = s_wk.hash_head[ny * HASH_COLS + nx]; idx >= 0; idx = s_wk.hash_next[idx]) {
+                    float ddx = s_wk.nodes[idx].u - nu;
+                    float ddy = s_wk.nodes[idx].v - nv;
+                    if (ddx * ddx + ddy * ddy < min_dist2) {
+                        too_close = true;
+                        break;
+                    }
+                }
             }
         }
         if (too_close) continue;
 
-        maix_vec3d_node_t *nd = &s_nodes[s_node_cnt++];
+        int ni = s_node_cnt++;
+        maix_vec3d_node_t *nd = &s_wk.nodes[ni];
         memset(nd, 0, sizeof(*nd));
         nd->active = true;
         nd->id = s_next_id++;
         nd->u = nu;
         nd->v = nv;
         nd->z = 1.25f;
-        nd->x = (nu - 160.0f) / 160.0f * nd->z;
-        nd->y = -(nv - 120.0f) / 160.0f * nd->z;
+        nd->x = (nu - 160.0f) / 145.0f * nd->z;
+        nd->y = -(nv - 120.0f) / 145.0f * nd->z;
         nd->depth_conf = 0.0f;
         nd->track_age = 0;
         sample_node_color(fb320, nu, nv, &nd->r, &nd->g, &nd->b);
+
+        int cell = hy * HASH_COLS + hx;
+        s_wk.hash_next[ni] = s_wk.hash_head[cell];
+        s_wk.hash_head[cell] = (int16_t)ni;
     }
 }
 
@@ -420,50 +475,66 @@ static uint8_t measure_edge_support(int x0, int y0, int x1, int y1)
 static void build_vector_edges(void)
 {
     s_edge_cnt = 0;
-    const float max_len2 = 92.0f * 92.0f; /* Max straight vector length in 320x240 space */
+    if (s_node_cnt < 2 || !s_wk.nodes || !s_wk.edges) return;
 
+    /* Spatial hash (16x12) for fast O(N) neighbor graph construction up to N=1024 */
+    memset(s_wk.hash_head, -1, HASH_COLS * HASH_ROWS * sizeof(int16_t));
     for (int i = 0; i < s_node_cnt; i++) {
-        int nb_idx[5] = {-1, -1, -1, -1, -1};
-        float nb_d2[5] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f};
+        int hx = clamp_i((int)(s_wk.nodes[i].u * HASH_COLS / MAIX_CAM_W), 0, HASH_COLS - 1);
+        int hy = clamp_i((int)(s_wk.nodes[i].v * HASH_ROWS / MAIX_CAM_H), 0, HASH_ROWS - 1);
+        int cell = hy * HASH_COLS + hx;
+        s_wk.hash_next[i] = s_wk.hash_head[cell];
+        s_wk.hash_head[cell] = (int16_t)i;
+    }
 
-        for (int j = 0; j < s_node_cnt; j++) {
-            if (i == j) continue;
-            float dx = s_nodes[j].u - s_nodes[i].u;
-            float dy = s_nodes[j].v - s_nodes[i].v;
-            float d2 = dx * dx + dy * dy;
-            if (d2 > max_len2 || d2 < 25.0f) continue;
+    const int max_nb = (s_node_cnt > 256) ? 3 : 4;
+    const float max_len = (s_node_cnt > 512) ? 28.0f : ((s_node_cnt > 256) ? 40.0f : ((s_node_cnt > 96) ? 62.0f : 92.0f));
+    const float max_len2 = max_len * max_len;
+    const int search_r = (s_node_cnt > 256) ? 1 : 2;
 
-            for (int k = 0; k < 5; k++) {
-                if (d2 < nb_d2[k]) {
-                    for (int m = 4; m > k; m--) {
-                        nb_d2[m] = nb_d2[m - 1];
-                        nb_idx[m] = nb_idx[m - 1];
+    for (int i = 0; i < s_node_cnt && s_edge_cnt < MAIX_VEC3D_MAX_EDGES; i++) {
+        int nb_idx[4] = {-1, -1, -1, -1};
+        float nb_d2[4] = {1e9f, 1e9f, 1e9f, 1e9f};
+        int hx = clamp_i((int)(s_wk.nodes[i].u * HASH_COLS / MAIX_CAM_W), 0, HASH_COLS - 1);
+        int hy = clamp_i((int)(s_wk.nodes[i].v * HASH_ROWS / MAIX_CAM_H), 0, HASH_ROWS - 1);
+
+        for (int dy = -search_r; dy <= search_r; dy++) {
+            int ny = hy + dy;
+            if (ny < 0 || ny >= HASH_ROWS) continue;
+            for (int dx = -search_r; dx <= search_r; dx++) {
+                int nx = hx + dx;
+                if (nx < 0 || nx >= HASH_COLS) continue;
+                for (int16_t j = s_wk.hash_head[ny * HASH_COLS + nx]; j >= 0; j = s_wk.hash_next[j]) {
+                    /* Only consider j > i so every undirected pair is visited once (zero duplicate scan!) */
+                    if (j <= i) continue;
+                    float ddx = s_wk.nodes[j].u - s_wk.nodes[i].u;
+                    float ddy = s_wk.nodes[j].v - s_wk.nodes[i].v;
+                    float d2 = ddx * ddx + ddy * ddy;
+                    if (d2 > max_len2 || d2 < 16.0f) continue;
+
+                    for (int k = 0; k < max_nb; k++) {
+                        if (d2 < nb_d2[k]) {
+                            for (int m = max_nb - 1; m > k; m--) {
+                                nb_d2[m] = nb_d2[m - 1];
+                                nb_idx[m] = nb_idx[m - 1];
+                            }
+                            nb_d2[k] = d2;
+                            nb_idx[k] = j;
+                            break;
+                        }
                     }
-                    nb_d2[k] = d2;
-                    nb_idx[k] = j;
-                    break;
                 }
             }
         }
 
         int added_for_i = 0;
-        for (int k = 0; k < 5 && s_edge_cnt < MAIX_VEC3D_MAX_EDGES; k++) {
+        for (int k = 0; k < max_nb && s_edge_cnt < MAIX_VEC3D_MAX_EDGES; k++) {
             int j = nb_idx[k];
             if (j < 0) continue;
-            int a = i < j ? i : j;
-            int b = i < j ? j : i;
-
-            bool dup = false;
-            for (int e = 0; e < s_edge_cnt; e++) {
-                if (s_edges[e].a == a && s_edges[e].b == b) { dup = true; break; }
-            }
-            if (dup) continue;
-
-            uint8_t sup = measure_edge_support((int)(s_nodes[a].u * 0.5f), (int)(s_nodes[a].v * 0.5f),
-                                               (int)(s_nodes[b].u * 0.5f), (int)(s_nodes[b].v * 0.5f));
-            /* Keep vectors with strong 2nd-derivative edge support, or closest neighbor backbone */
-            if (sup >= 42 || (k == 0 && added_for_i == 0 && nb_d2[k] < 60.0f * 60.0f)) {
-                s_edges[s_edge_cnt++] = (maix_vec3d_edge_t){(uint16_t)a, (uint16_t)b, sup};
+            uint8_t sup = measure_edge_support((int)(s_wk.nodes[i].u * 0.5f), (int)(s_wk.nodes[i].v * 0.5f),
+                                               (int)(s_wk.nodes[j].u * 0.5f), (int)(s_wk.nodes[j].v * 0.5f));
+            if (sup >= 42 || (k == 0 && added_for_i == 0 && nb_d2[k] < (max_len * 0.65f) * (max_len * 0.65f))) {
+                s_wk.edges[s_edge_cnt++] = (maix_vec3d_edge_t){(uint16_t)i, (uint16_t)j, sup};
                 added_for_i++;
             }
         }
@@ -549,28 +620,32 @@ static bool klt_track_level(const uint8_t *prev, const uint8_t *curr, int w, int
     return true;
 }
 
-static bool klt_track_point_pyramidal(float px0, float py0, float *cx0, float *cy0)
+static bool klt_track_point_pyramidal(float px0, float py0, float *cx0, float *cy0, bool fast_mode)
 {
+    int wr = fast_mode ? 2 : 3;
+    int it = fast_mode ? 3 : 4;
     /* Coarse level (80x60) */
     float p1x = px0 * 0.5f, p1y = py0 * 0.5f;
     float c1x = p1x, c1y = p1y;
-    if (!klt_track_level(s_wk.pyr_prev, s_wk.pyr_curr, W1, H1, p1x, p1y, &c1x, &c1y, 3, 4)) {
+    if (!klt_track_level(s_wk.pyr_prev, s_wk.pyr_curr, W1, H1, p1x, p1y, &c1x, &c1y, wr, it)) {
         return false;
     }
 
     /* Fine level (160x120) forward */
     float fx = c1x * 2.0f, fy = c1y * 2.0f;
-    if (!klt_track_level(s_wk.y_prev, s_wk.y_curr, W0, H0, px0, py0, &fx, &fy, 3, 4)) {
+    if (!klt_track_level(s_wk.y_prev, s_wk.y_curr, W0, H0, px0, py0, &fx, &fy, wr, it)) {
         return false;
     }
 
-    /* Forward-backward consistency check */
-    float bx = px0, by = py0;
-    if (!klt_track_level(s_wk.y_curr, s_wk.y_prev, W0, H0, fx, fy, &bx, &by, 3, 3)) {
-        return false;
+    if (!fast_mode) {
+        /* Forward-backward consistency check */
+        float bx = px0, by = py0;
+        if (!klt_track_level(s_wk.y_curr, s_wk.y_prev, W0, H0, fx, fy, &bx, &by, wr, 3)) {
+            return false;
+        }
+        float fb_err2 = (bx - px0) * (bx - px0) + (by - py0) * (by - py0);
+        if (fb_err2 > 2.25f) return false; /* > 1.5 px FB error */
     }
-    float fb_err2 = (bx - px0) * (bx - px0) + (by - py0) * (by - py0);
-    if (fb_err2 > 2.25f) return false; /* > 1.5 px FB error */
 
     *cx0 = fx;
     *cy0 = fy;
@@ -586,7 +661,7 @@ static void estimate_global_visual_flow(float *out_dx, float *out_dy)
     int ok = 0;
     for (int i = 0; i < 9; i++) {
         float cx = 0, cy = 0;
-        if (klt_track_point_pyramidal((float)pts_x[i], (float)pts_y[i], &cx, &cy)) {
+        if (klt_track_point_pyramidal((float)pts_x[i], (float)pts_y[i], &cx, &cy, false)) {
             sx += (cx - (float)pts_x[i]);
             sy += (cy - (float)pts_y[i]);
             ok++;
@@ -612,29 +687,29 @@ static int float_cmp(const void *a, const void *b)
 
 static void track_nodes_and_update_3d(const uint16_t *fb320)
 {
-    float speeds[MAIX_VEC3D_MAX_NODES];
+    bool fast_klt = (s_node_cnt > 192);
     int spd_cnt = 0;
     int kept = 0;
 
     for (int i = 0; i < s_node_cnt; i++) {
-        float px = s_nodes[i].u * 0.5f;
-        float py = s_nodes[i].v * 0.5f;
+        float px = s_wk.nodes[i].u * 0.5f;
+        float py = s_wk.nodes[i].v * 0.5f;
         float cx = px, cy = py;
 
-        if (klt_track_point_pyramidal(px, py, &cx, &cy)) {
+        if (klt_track_point_pyramidal(px, py, &cx, &cy, fast_klt)) {
             float nu = cx * 2.0f;
             float nv = cy * 2.0f;
-            float vx = nu - s_nodes[i].u;
-            float vy = nv - s_nodes[i].v;
+            float vx = nu - s_wk.nodes[i].u;
+            float vy = nv - s_wk.nodes[i].v;
             float sp = sqrtf(vx * vx + vy * vy);
             if (sp < 42.0f && nu >= 8.0f && nu < MAIX_CAM_W - 8.0f && nv >= 8.0f && nv < MAIX_CAM_H - 8.0f) {
-                if (kept != i) s_nodes[kept] = s_nodes[i];
-                s_nodes[kept].u = nu;
-                s_nodes[kept].v = nv;
-                s_nodes[kept].vx = vx;
-                s_nodes[kept].vy = vy;
-                s_nodes[kept].track_age++;
-                speeds[spd_cnt++] = sp;
+                if (kept != i) s_wk.nodes[kept] = s_wk.nodes[i];
+                s_wk.nodes[kept].u = nu;
+                s_wk.nodes[kept].v = nv;
+                s_wk.nodes[kept].vx = vx;
+                s_wk.nodes[kept].vy = vy;
+                s_wk.nodes[kept].track_age++;
+                s_wk.speeds[spd_cnt++] = sp;
                 kept++;
             }
         }
@@ -645,25 +720,23 @@ static void track_nodes_and_update_3d(const uint16_t *fb320)
     /* Compute median node speed (scene motion baseline) */
     float med_sp = 0.0f;
     if (spd_cnt >= 4) {
-        qsort(speeds, (size_t)spd_cnt, sizeof(float), float_cmp);
-        med_sp = speeds[spd_cnt / 2];
+        qsort(s_wk.speeds, (size_t)spd_cnt, sizeof(float), float_cmp);
+        med_sp = s_wk.speeds[spd_cnt / 2];
     }
     s_st.mean_flow = med_sp;
 
     /* Update 3D depth via relative parallax speed when camera translates cleanly */
     int ready_3d = 0;
     for (int i = 0; i < s_node_cnt; i++) {
-        maix_vec3d_node_t *nd = &s_nodes[i];
+        maix_vec3d_node_t *nd = &s_wk.nodes[i];
         if (med_sp >= 0.75f && nd->track_age >= 2) {
             float sp = sqrtf(nd->vx * nd->vx + nd->vy * nd->vy);
-            /* Faster-moving node = closer (smaller Z); slower-moving node = farther (larger Z) */
             float rel = (sp + 0.35f) / (med_sp + 0.35f);
             float z_meas = clamp_f(1.25f / rel, 0.35f, 2.80f);
             float alpha = clamp_f(0.18f * (1.0f - 0.65f * nd->depth_conf), 0.05f, 0.25f);
             nd->z = nd->z * (1.0f - alpha) + z_meas * alpha;
             nd->depth_conf = clamp_f(nd->depth_conf + 0.06f * fminf(med_sp, 4.0f) * 0.5f, 0.0f, 1.0f);
         }
-        /* Re-project back to metric-normalized 3D camera frame */
         nd->x = ((nd->u - 160.0f) / 145.0f) * nd->z;
         nd->y = -((nd->v - 120.0f) / 145.0f) * nd->z;
         if (nd->depth_conf >= 0.20f) ready_3d++;
@@ -716,18 +789,19 @@ static void render_scan_overlay(uint16_t *fb)
 
     /* Draw extracted straight vector edges */
     for (int e = 0; e < s_edge_cnt; e++) {
-        const maix_vec3d_node_t *na = &s_nodes[s_edges[e].a];
-        const maix_vec3d_node_t *nb = &s_nodes[s_edges[e].b];
+        const maix_vec3d_node_t *na = &s_wk.nodes[s_wk.edges[e].a];
+        const maix_vec3d_node_t *nb = &s_wk.nodes[s_wk.edges[e].b];
         uint16_t col = depth_to_color565(0.5f * (na->z + nb->z), 0.5f * (na->depth_conf + nb->depth_conf));
         maix_draw_line(fb, MAIX_CAM_W, MAIX_CAM_H, (int)na->u, (int)na->v, (int)nb->u, (int)nb->v, col, 1);
     }
 
     /* Draw tracked crossing nodes + motion vectors */
+    int nrad = (s_node_cnt > 256) ? 1 : 2;
     for (int i = 0; i < s_node_cnt; i++) {
-        const maix_vec3d_node_t *nd = &s_nodes[i];
+        const maix_vec3d_node_t *nd = &s_wk.nodes[i];
         uint16_t col = depth_to_color565(nd->z, nd->depth_conf);
-        maix_draw_circle(fb, MAIX_CAM_W, MAIX_CAM_H, (int)nd->u, (int)nd->v, 2, col, -1);
-        if (fabsf(nd->vx) + fabsf(nd->vy) > 1.2f) {
+        maix_draw_circle(fb, MAIX_CAM_W, MAIX_CAM_H, (int)nd->u, (int)nd->v, nrad, col, -1);
+        if (s_node_cnt <= 256 && fabsf(nd->vx) + fabsf(nd->vy) > 1.2f) {
             maix_draw_line(fb, MAIX_CAM_W, MAIX_CAM_H,
                            (int)nd->u, (int)nd->v,
                            (int)(nd->u - nd->vx * 2.0f), (int)(nd->v - nd->vy * 2.0f),
@@ -784,9 +858,9 @@ static void render_3d_model_view(uint16_t *fb)
     if (s_node_cnt > 0) {
         cz_c = 0;
         for (int i = 0; i < s_node_cnt; i++) {
-            cx_c += s_nodes[i].x;
-            cy_c += s_nodes[i].y;
-            cz_c += s_nodes[i].z;
+            cx_c += s_wk.nodes[i].x;
+            cy_c += s_wk.nodes[i].y;
+            cz_c += s_wk.nodes[i].z;
         }
         cx_c /= (float)s_node_cnt;
         cy_c /= (float)s_node_cnt;
@@ -813,33 +887,29 @@ static void render_3d_model_view(uint16_t *fb)
         }
     }
 
-    /* Project all 3D nodes */
-    int sx[MAIX_VEC3D_MAX_NODES];
-    int sy[MAIX_VEC3D_MAX_NODES];
-    float rz[MAIX_VEC3D_MAX_NODES];
-    bool vis[MAIX_VEC3D_MAX_NODES];
+    /* Project all 3D nodes into PSRAM scratch buffers */
     for (int i = 0; i < s_node_cnt; i++) {
-        vis[i] = project_3d(s_nodes[i].x, s_nodes[i].y, s_nodes[i].z, cx_c, cy_c, cz_c,
-                            cyaw, syaw, cpitch, spitch, croll, sroll, s_st.view_dist,
-                            &sx[i], &sy[i], &rz[i]);
+        s_wk.proj_vis[i] = project_3d(s_wk.nodes[i].x, s_wk.nodes[i].y, s_wk.nodes[i].z, cx_c, cy_c, cz_c,
+                                      cyaw, syaw, cpitch, spitch, croll, sroll, s_st.view_dist,
+                                      &s_wk.proj_sx[i], &s_wk.proj_sy[i], &s_wk.proj_rz[i]) ? 1 : 0;
     }
 
     /* Draw 3D wireframe vectors */
     for (int e = 0; e < s_edge_cnt; e++) {
-        int a = s_edges[e].a;
-        int b = s_edges[e].b;
-        if (!vis[a] || !vis[b]) continue;
-        float zm = 0.5f * (s_nodes[a].z + s_nodes[b].z);
+        int a = s_wk.edges[e].a;
+        int b = s_wk.edges[e].b;
+        if (!s_wk.proj_vis[a] || !s_wk.proj_vis[b]) continue;
+        float zm = 0.5f * (s_wk.nodes[a].z + s_wk.nodes[b].z);
         uint16_t col = depth_to_color565(zm, 1.0f);
-        maix_draw_line(fb, MAIX_CAM_W, MAIX_CAM_H, sx[a], sy[a], sx[b], sy[b], col, 1);
+        maix_draw_line(fb, MAIX_CAM_W, MAIX_CAM_H, s_wk.proj_sx[a], s_wk.proj_sy[a], s_wk.proj_sx[b], s_wk.proj_sy[b], col, 1);
     }
 
     /* Draw 3D vertices */
     for (int i = 0; i < s_node_cnt; i++) {
-        if (!vis[i]) continue;
-        uint16_t col = depth_to_color565(s_nodes[i].z, 1.0f);
-        int rad = rz[i] < 2.2f ? 3 : 2;
-        maix_draw_circle(fb, MAIX_CAM_W, MAIX_CAM_H, sx[i], sy[i], rad, col, -1);
+        if (!s_wk.proj_vis[i]) continue;
+        uint16_t col = depth_to_color565(s_wk.nodes[i].z, 1.0f);
+        int rad = (s_node_cnt > 256) ? 1 : (s_wk.proj_rz[i] < 2.2f ? 3 : 2);
+        maix_draw_circle(fb, MAIX_CAM_W, MAIX_CAM_H, s_wk.proj_sx[i], s_wk.proj_sy[i], rad, col, -1);
     }
 
     /* Top mini header inside 240x240 visible area (x: 40..280) */
@@ -862,11 +932,24 @@ esp_err_t maix_vec3d_init(void)
     s_wk.cb_curr  = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.pyr_curr = (uint8_t *)heap_caps_calloc(W1 * H1, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.pyr_prev = (uint8_t *)heap_caps_calloc(W1 * H1, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_wk.lap_buf  = (int16_t *)heap_caps_calloc(W0 * H0, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_wk.edge_map = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.lap_buf   = (int16_t *)heap_caps_calloc(W0 * H0, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.edge_map  = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.nodes     = (maix_vec3d_node_t *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(maix_vec3d_node_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.edges     = (maix_vec3d_edge_t *)heap_caps_calloc(MAIX_VEC3D_MAX_EDGES, sizeof(maix_vec3d_edge_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.cands     = (vec3d_cand_t *)heap_caps_calloc(2048, sizeof(vec3d_cand_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.speeds    = (float *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.proj_sx   = (int *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(int), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.proj_sy   = (int *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(int), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.proj_rz   = (float *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.proj_vis  = (uint8_t *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.hash_head = (int16_t *)heap_caps_calloc(HASH_COLS * HASH_ROWS, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.hash_next = (int16_t *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     if (!s_wk.y_curr || !s_wk.y_prev || !s_wk.cr_curr || !s_wk.cb_curr ||
-        !s_wk.pyr_curr || !s_wk.pyr_prev || !s_wk.lap_buf || !s_wk.edge_map) {
+        !s_wk.pyr_curr || !s_wk.pyr_prev || !s_wk.lap_buf || !s_wk.edge_map ||
+        !s_wk.nodes || !s_wk.edges || !s_wk.cands || !s_wk.speeds ||
+        !s_wk.proj_sx || !s_wk.proj_sy || !s_wk.proj_rz || !s_wk.proj_vis ||
+        !s_wk.hash_head || !s_wk.hash_next) {
         ESP_LOGE(TAG, "Failed to allocate Vec3D PSRAM buffers");
         return ESP_ERR_NO_MEM;
     }
@@ -952,6 +1035,30 @@ maix_vec3d_mode_t maix_vec3d_get_mode(void) { return s_st.mode; }
 void maix_vec3d_set_target_nodes(int n)
 {
     s_target_nodes = clamp_i(n, 16, MAIX_VEC3D_MAX_NODES);
+    int best = 0;
+    int best_d = abs(s_target_nodes - k_node_steps[0]);
+    for (int i = 1; i < k_node_step_count; i++) {
+        int d = abs(s_target_nodes - k_node_steps[i]);
+        if (d < best_d) { best_d = d; best = i; }
+    }
+    s_target_step_idx = best;
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_node_cnt > s_target_nodes) s_node_cnt = s_target_nodes;
+        xSemaphoreGive(s_lock);
+    }
+}
+
+void maix_vec3d_step_target_nodes(int delta)
+{
+    int nxt = clamp_i(s_target_step_idx + (delta > 0 ? 1 : -1), 0, k_node_step_count - 1);
+    s_target_step_idx = nxt;
+    s_target_nodes = k_node_steps[nxt];
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_node_cnt > s_target_nodes) s_node_cnt = s_target_nodes;
+        xSemaphoreGive(s_lock);
+    }
 }
 
 int maix_vec3d_get_target_nodes(void) { return s_target_nodes; }
@@ -1015,16 +1122,21 @@ static char *base64_encode(const uint8_t *in, size_t len)
 
 char *maix_vec3d_export_threejs_json(void)
 {
-    maix_vec3d_node_t nodes[MAIX_VEC3D_MAX_NODES];
-    maix_vec3d_edge_t edges[MAIX_VEC3D_MAX_EDGES];
+    maix_vec3d_node_t *nodes = (maix_vec3d_node_t *)heap_caps_malloc(MAIX_VEC3D_MAX_NODES * sizeof(maix_vec3d_node_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    maix_vec3d_edge_t *edges = (maix_vec3d_edge_t *)heap_caps_malloc(MAIX_VEC3D_MAX_EDGES * sizeof(maix_vec3d_edge_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nodes || !edges) {
+        free(nodes);
+        free(edges);
+        return NULL;
+    }
     int nc = 0, ec = 0;
 
-    if (s_lock) {
+    if (s_lock && s_wk.nodes && s_wk.edges) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         nc = s_node_cnt;
         ec = s_edge_cnt;
-        if (nc > 0) memcpy(nodes, s_nodes, (size_t)nc * sizeof(nodes[0]));
-        if (ec > 0) memcpy(edges, s_edges, (size_t)ec * sizeof(edges[0]));
+        if (nc > 0) memcpy(nodes, s_wk.nodes, (size_t)nc * sizeof(nodes[0]));
+        if (ec > 0) memcpy(edges, s_wk.edges, (size_t)ec * sizeof(edges[0]));
         xSemaphoreGive(s_lock);
     }
 
@@ -1090,21 +1202,28 @@ char *maix_vec3d_export_threejs_json(void)
 
     char *txt = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
+    free(nodes);
+    free(edges);
     return txt;
 }
 
 char *maix_vec3d_export_gltf_json(void)
 {
-    maix_vec3d_node_t nodes[MAIX_VEC3D_MAX_NODES];
-    maix_vec3d_edge_t edges[MAIX_VEC3D_MAX_EDGES];
+    maix_vec3d_node_t *nodes = (maix_vec3d_node_t *)heap_caps_malloc(MAIX_VEC3D_MAX_NODES * sizeof(maix_vec3d_node_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    maix_vec3d_edge_t *edges = (maix_vec3d_edge_t *)heap_caps_malloc(MAIX_VEC3D_MAX_EDGES * sizeof(maix_vec3d_edge_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nodes || !edges) {
+        free(nodes);
+        free(edges);
+        return NULL;
+    }
     int nc = 0, ec = 0;
 
-    if (s_lock) {
+    if (s_lock && s_wk.nodes && s_wk.edges) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         nc = s_node_cnt;
         ec = s_edge_cnt;
-        if (nc > 0) memcpy(nodes, s_nodes, (size_t)nc * sizeof(nodes[0]));
-        if (ec > 0) memcpy(edges, s_edges, (size_t)ec * sizeof(edges[0]));
+        if (nc > 0) memcpy(nodes, s_wk.nodes, (size_t)nc * sizeof(nodes[0]));
+        if (ec > 0) memcpy(edges, s_wk.edges, (size_t)ec * sizeof(edges[0]));
         xSemaphoreGive(s_lock);
     }
     if (nc == 0) {
@@ -1120,7 +1239,11 @@ char *maix_vec3d_export_gltf_json(void)
     size_t tot_bytes = pos_bytes + col_bytes + idx_bytes;
 
     uint8_t *bin = (uint8_t *)heap_caps_calloc(1, tot_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!bin) return NULL;
+    if (!bin) {
+        free(nodes);
+        free(edges);
+        return NULL;
+    }
 
     float *pbuf = (float *)bin;
     float *cbuf = (float *)(bin + pos_bytes);
@@ -1151,6 +1274,8 @@ char *maix_vec3d_export_gltf_json(void)
 
     char *b64 = base64_encode(bin, tot_bytes);
     free(bin);
+    free(nodes);
+    free(edges);
     if (!b64) return NULL;
 
     size_t uri_len = strlen(b64) + 40;

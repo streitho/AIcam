@@ -289,9 +289,8 @@ static void on_live_key(lv_event_t *e)
                 if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_vec3d_orbit_delta(12.0f, 0.0f);
                 else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_vec3d_orbit_delta(-12.0f, 0.0f);
             } else {
-                int tn = maix_vec3d_get_target_nodes();
-                if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_vec3d_set_target_nodes(tn + 8);
-                else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_vec3d_set_target_nodes(tn - 8);
+                if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_vec3d_step_target_nodes(+1);
+                else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_vec3d_step_target_nodes(-1);
                 snprintf(s_cam_toast, sizeof(s_cam_toast), "Top-N Nodes: %d", maix_vec3d_get_target_nodes());
                 s_cam_toast_until_us = esp_timer_get_time() + 1000000LL;
             }

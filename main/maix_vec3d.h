@@ -9,8 +9,8 @@
 extern "C" {
 #endif
 
-#define MAIX_VEC3D_MAX_NODES  64
-#define MAIX_VEC3D_MAX_EDGES  192
+#define MAIX_VEC3D_MAX_NODES  1024
+#define MAIX_VEC3D_MAX_EDGES  2560
 
 typedef enum {
     MAIX_VEC3D_MODE_SCAN = 0, /* Live 2nd-derivative extraction, KLT tracking & parallax depth */
@@ -63,6 +63,7 @@ void maix_vec3d_process_and_render(uint16_t *fb_320x240);
 void maix_vec3d_set_mode(maix_vec3d_mode_t mode);
 maix_vec3d_mode_t maix_vec3d_get_mode(void);
 void maix_vec3d_set_target_nodes(int n);
+void maix_vec3d_step_target_nodes(int delta);
 int maix_vec3d_get_target_nodes(void);
 void maix_vec3d_set_wireframe_only(bool on);
 bool maix_vec3d_get_wireframe_only(void);
