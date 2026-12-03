@@ -4,6 +4,7 @@ Standalone MaixCAM 2-inspired firmware ROM for the **Espressif ESP32-P4-EYE** (`
 
 ## Features
 
+- **Hardware-Decoded Boot Movie (`240×240 @ 24 fps`)**: Plays an embedded cybernetic P4-EYE iris boot movie via ESP32-P4 hardware JPEG decoding while Wi-Fi 6, BLE 5.3, and camera auto-exposure warm up in the background. Drop your own `/sdcard/boot.mjpeg` (or `/spiffs/boot.mjpeg`) to customize it, or convert any `.mp4`/`.gif` using `python3 tools/make_boot_movie.py --input video.mp4 --output boot.mjpeg` (press Button 1 or wheel to skip early).
 - **MaixOS 240×240 LVGL 9 Launcher** (rotary encoder + nav buttons + Button 1 Back / long-press Fill LED):
   - **Camera & Rec**: Live viewfinder, top-wheel exponential digital zoom (`1.0x–20.0x`), 2-step AI zoom resolution enhancement (`OFF` / `FAST` / `HQ`), neighbor-pixel XOR contrast toggle, LEDC PWM Flash-LED (`OFF` / `100%` / `60%` / `30%`), HW JPEG snapshots, MJPEG video recording
   - **Face AI**: 100% on-device ESP-DL INT8 PIE-SIMD `HumanFaceDetect` (MSRMNP_S8_V1) with bounding boxes + 5 facial landmarks + `CommProtocol` telemetry

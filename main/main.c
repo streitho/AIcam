@@ -4,6 +4,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "maix_boot.h"
 #include "maix_camera.h"
 #include "maix_comm.h"
 #include "maix_hw.h"
@@ -22,17 +23,18 @@ void app_main(void)
 
     lv_display_t *disp = NULL;
     ESP_ERROR_CHECK(maix_hw_init(&disp));
+
+    /* Start background subsystems while the hardware-JPEG boot movie plays */
     ESP_ERROR_CHECK(maix_py_init());
     ESP_ERROR_CHECK(maix_cam_init());
-
-    maix_ui_init(disp);
     maix_wifi_start_async();
     maix_comm_start();
 
-    /* Give Wi-Fi netif a brief moment to initialize before starting HTTP servers */
-    vTaskDelay(pdMS_TO_TICKS(1500));
+    maix_boot_play(disp);
+
+    maix_ui_init(disp);
     maix_web_start();
 
-    ESP_LOGI(TAG, "MaixOS ready! Web IDE http://%s | MJPEG :81/stream | Comm :5555",
-             maix_wifi_best_ip());
+    ESP_LOGI(TAG, "MaixOS ready! Web IDE http://%s/ide | Live http://%s | MJPEG :81/stream | Comm :5555",
+             maix_wifi_best_ip(), maix_wifi_best_ip());
 }

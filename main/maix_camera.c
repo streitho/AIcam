@@ -661,7 +661,11 @@ static void cam_capture_task(void *arg)
 
     int64_t fps_t0 = esp_timer_get_time();
     uint32_t fps_frames = 0;
-    int auto_eval_settle = 0;
+
+    /* Auto-optimize exposure at startup once OV2710 AEC/AGC warms up (~12 frames) */
+    ov_enable_auto_aec();
+    s_st.exp_evaluating = true;
+    int auto_eval_settle = 12;
 
     while (1) {
         /* Handle queued hardware exposure updates cleanly from the camera task */

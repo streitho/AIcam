@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.c"
         "maix_hw.c"
+        "maix_boot.c"
         "maix_wifi.c"
         "maix_ble.c"
         "maix_comm.c"
@@ -13,6 +14,7 @@ idf_component_register(
         "maix_web.c"
         "pocketpy.c"
     INCLUDE_DIRS "."
+    EMBED_FILES "boot_movie.mjpeg"
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation -Wno-stringop-truncation)
