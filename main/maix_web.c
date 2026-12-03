@@ -24,6 +24,26 @@ static const char *TAG = "maix_web";
 static httpd_handle_t s_srv_ide = NULL;
 static httpd_handle_t s_srv_stream = NULL;
 
+/* Full-screen live camera viewer (served on Hotspot root 192.168.4.1/ and /live) */
+static const char k_fullscreen_html[] =
+"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>MaixP4-EYE Live</title><style>"
+"html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}"
+"#v{width:100vw;height:100vh;object-fit:contain;display:block;background:#000}"
+"#ide{position:fixed;right:10px;bottom:10px;padding:5px 9px;background:rgba(15,23,42,.55);color:#cbd5e1;"
+"border:1px solid rgba(148,163,184,.35);border-radius:6px;font:12px system-ui,sans-serif;text-decoration:none;opacity:.45}"
+"#ide:hover{opacity:1;color:#00f5d4;border-color:#00f5d4}"
+"</style></head><body>"
+"<img id='v' alt='Live'>"
+"<a id='ide' href='/ide'>Web IDE</a>"
+"<script>"
+"const v=document.getElementById('v');"
+"function go(){v.src='http://'+location.hostname+':81/stream?t='+Date.now();}"
+"v.onerror=()=>setTimeout(go,1200);"
+"v.ondblclick=()=>{if(!document.fullscreenElement)document.documentElement.requestFullscreen().catch(()=>{});else document.exitFullscreen().catch(()=>{});};"
+"go();"
+"</script></body></html>";
+
 /* Embedded offline-ready MaixVision Web IDE */
 static const char k_index_html[] =
 "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -156,8 +176,29 @@ static char *read_req_body(httpd_req_t *req, size_t max_len)
 
 static esp_err_t h_index(httpd_req_t *req)
 {
+    /* On WLAN Hotspot (192.168.4.1) when SoftAP is active, transmit full-screen live image;
+     * keep the full Web IDE untouched at /ide (and at / over STA Wi-Fi). */
+    char host[64] = {0};
+    bool is_hotspot = false;
+    if (maix_wifi_is_ap_enabled() && httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK) {
+        if (strncmp(host, "192.168.4.1", 11) == 0) {
+            is_hotspot = true;
+        }
+    }
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, is_hotspot ? k_fullscreen_html : k_index_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_ide(httpd_req_t *req)
+{
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, k_index_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_live_full(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, k_fullscreen_html, HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t h_status(httpd_req_t *req)
@@ -172,6 +213,10 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "py_running", maix_py_is_running());
     cJSON_AddNumberToObject(root, "fps", cst.fps);
     cJSON_AddNumberToObject(root, "zoom", cst.zoom);
+    cJSON_AddNumberToObject(root, "exposure_us", cst.exposure_us);
+    char exp_str[16];
+    maix_cam_format_exposure(cst.exposure_us, exp_str, sizeof(exp_str));
+    cJSON_AddStringToObject(root, "exposure", exp_str);
     cJSON_AddStringToObject(root, "sr_mode", maix_cam_sr_mode_name(cst.sr_mode));
     cJSON_AddBoolToObject(root, "xor_contrast", cst.xor_contrast);
     cJSON_AddBoolToObject(root, "recording", cst.recording);
@@ -180,6 +225,8 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "heap", (double)esp_get_free_heap_size());
     cJSON_AddStringToObject(root, "ip", maix_wifi_best_ip());
     cJSON_AddStringToObject(root, "ap_ssid", wst.ap_ssid);
+    cJSON_AddBoolToObject(root, "ap_enabled", wst.ap_enabled);
+    cJSON_AddBoolToObject(root, "ap_active", wst.ap_active);
     cJSON_AddBoolToObject(root, "sd", maix_hw_sd_mounted());
     cJSON_AddBoolToObject(root, "led", maix_hw_get_led());
     cJSON_AddNumberToObject(root, "led_pct", maix_hw_get_led_pct());
@@ -563,8 +610,10 @@ esp_err_t maix_web_start(void)
     }
 
     static const httpd_uri_t uris[] = {
-        {"/",                 HTTP_GET,  h_index,        NULL},
-        {"/api/status",       HTTP_GET,  h_status,       NULL},
+        {"/",                   HTTP_GET,  h_index,          NULL},
+        {"/ide",                HTTP_GET,  h_ide,            NULL},
+        {"/live",               HTTP_GET,  h_live_full,      NULL},
+        {"/api/status",         HTTP_GET,  h_status,         NULL},
         {"/api/console",      HTTP_GET,  h_console,      NULL},
         {"/api/run",          HTTP_POST, h_run,          NULL},
         {"/api/stop",         HTTP_POST, h_stop,         NULL},

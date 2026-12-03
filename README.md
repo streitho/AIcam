@@ -5,7 +5,7 @@ Standalone MaixCAM 2-inspired firmware ROM for the **Espressif ESP32-P4-EYE** (`
 ## Features
 
 - **MaixOS 240×240 LVGL 9 Launcher** (rotary encoder + nav buttons + Button 1 Back / long-press Fill LED):
-  - **Camera & Rec**: Live viewfinder, top-wheel digital zoom (`1.0x–6.0x`), 2-step AI zoom resolution enhancement (`OFF` / `FAST` / `HQ`), neighbor-pixel XOR contrast toggle, LEDC PWM Flash-LED (`OFF` / `100%` / `60%` / `30%`), HW JPEG snapshots, MJPEG video recording
+  - **Camera & Rec**: Live viewfinder, top-wheel exponential digital zoom (`1.0x–20.0x`), 2-step AI zoom resolution enhancement (`OFF` / `FAST` / `HQ`), neighbor-pixel XOR contrast toggle, LEDC PWM Flash-LED (`OFF` / `100%` / `60%` / `30%`), HW JPEG snapshots, MJPEG video recording
   - **Face AI**: 100% on-device ESP-DL INT8 PIE-SIMD `HumanFaceDetect` (MSRMNP_S8_V1) with bounding boxes + 5 facial landmarks + `CommProtocol` telemetry
   - **Person AI**: 100% on-device ESP-DL INT8 PIE-SIMD `PedestrianDetect` (PICO_S8_V1) + `CommProtocol` telemetry
   - **Find Blobs**: Real-time CIE-LAB color blob tracker (Red / Green / Blue / Yellow presets via encoder)
@@ -15,18 +15,22 @@ Standalone MaixCAM 2-inspired firmware ROM for the **Espressif ESP32-P4-EYE** (`
   - **Audio Mic**: Live onboard PDM microphone waveform, VU meter, and 2s WAV recording
   - **Bluetooth LE (C6)**: Onboard ESP32-C6 BLE 5.3 via `esp_hosted` VHCI + NimBLE — active scan, Just Works pairing/bonding, GATT/LE Audio (`PACS`/`ASCS`/`VCS`/`BAS`/`HID`) discovery, and LE Audio Volume Control (`VCS`) *(BLE-only; C6 has no Classic BR/EDR A2DP radio)*
   - **Web IDE / Sys**: Live Wi-Fi 6 IP, SoftAP credentials, battery voltage, PSRAM, brightness & fill LED control
+  - **WLAN Hotspot (ON/OFF)**: Lowest launcher item — toggles the ESP32-C6 SoftAP (`MaixP4-EYE-XXXX`); when ON, `http://192.168.4.1/` opens a pure full-screen live camera window while keeping the full Web IDE at `/ide` (and at `/` on STA Wi-Fi)
 - **MaixPy v4-Compatible Python Engine (PocketPy 2.2 in 32 MB PSRAM)**:
   - `from maix import camera, display, image, nn, comm, app, time, sys, gpio, audio, ble`
   - `.mud` manifest parser + on-device ESP-DL detector mapping (`nn.Retinaface`, `nn.YOLO11`, `nn.YOLOv8`, `nn.Detect`)
 - **Built-In MaixVision-Style Web IDE & Robotics Streaming** (ESP32-C6 Wi-Fi 6 STA + automatic SoftAP `MaixP4-EYE-XXXX` / `maixcam2`):
-  - Port **80**: Offline-capable Web IDE (`http://192.168.4.1` or STA IP) with live preview, code editor, `Ctrl+Enter` Run/Stop, console, file manager, app switcher, and Wi-Fi settings
+  - Port **80**: Full-screen live camera viewer at `http://192.168.4.1/` (and `/live`), plus offline-capable Web IDE at `/ide` (or `http://<STA-IP>/`) with live preview, code editor, `Ctrl+Enter` Run/Stop, console, file manager, app switcher, BLE & Wi-Fi settings
   - Port **81**: Dedicated `/stream` HW-encoded MJPEG video feed
   - Port **5555**: MaixCAM 2 binary `CommProtocol` TCP server (`0xAA 0xCA 0xAC 0xBB` + CRC16-IBM)
 
 ## Controls on ESP32-P4-EYE
 
-- **Top Rotary Wheel (GPIO 48/47)**: Navigate menus; in **Camera & Rec**, smoothly adjust digital zoom (`1.0x–6.0x`)
-- **Top Wheel Press (GPIO 2)**: Launch selected app; in **Camera & Rec**, capture JPEG snapshot
+- **Top Rotary Wheel (GPIO 48/47)**: Navigate menus; in **Camera & Rec**, controls either **exponential digital zoom (`1.0x–20.0x`)** or **hardware exposure time / Belichtungszeit (`1/4000s–1/2s`)**
+- **Top Wheel Press (GPIO 2)**: Launch selected app; in **Camera & Rec**:
+  - **1× Press**: Capture JPEG snapshot
+  - **2× Double Press**: Switch top wheel rotation between **Zoom** and **Exposure Time (Belichtungszeit)**
+  - **3× Triple Press**: Automatically evaluate scene brightness & highlights and set optimal exposure time
 - **Side Buttons next to Display (in Camera & Rec)**:
   - **Top button (GPIO 3)**: Cycle Flash-LED PWM (`OFF` → `100%` → `60%` → `30%` → `OFF`)
   - **Middle button (GPIO 4)**: Toggle neighbor-pixel **XOR contrast** enhancement

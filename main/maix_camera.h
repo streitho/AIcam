@@ -26,7 +26,10 @@ typedef struct {
     uint16_t sensor_w;
     uint16_t sensor_h;
     float fps;
-    float zoom;                 /* 1.0 .. 6.0 */
+    float zoom;                 /* 1.0 .. 20.0 */
+    uint32_t exposure_us;       /* Current exposure time in microseconds */
+    bool exp_manual;            /* true = manual shutter, false = auto-evaluated/AE */
+    bool exp_evaluating;        /* true while auto optimum evaluation is running */
     maix_cam_sr_mode_t sr_mode; /* 0=OFF, 1=FAST, 2=HQ */
     bool xor_contrast;          /* Neighbor-pixel XOR contrast enhancement */
     bool hflip;
@@ -42,7 +45,15 @@ esp_err_t maix_cam_init(void);
 void maix_cam_get_status(maix_cam_status_t *out);
 
 void maix_cam_set_zoom(float zoom);
+void maix_cam_zoom_step(int delta);
 float maix_cam_get_zoom(void);
+
+/* Shutter speed / exposure time (Belichtungszeit) control on OV2710 */
+void maix_cam_exposure_step(int delta); /* +1 = longer exposure, -1 = shorter exposure */
+void maix_cam_exposure_auto_eval(void); /* Evaluate scene & lock optimal exposure time */
+uint32_t maix_cam_get_exposure_us(void);
+bool maix_cam_is_exposure_evaluating(void);
+void maix_cam_format_exposure(uint32_t us, char *out, size_t out_cap);
 void maix_cam_set_sr_mode(maix_cam_sr_mode_t mode);
 maix_cam_sr_mode_t maix_cam_get_sr_mode(void);
 const char *maix_cam_sr_mode_name(maix_cam_sr_mode_t mode);

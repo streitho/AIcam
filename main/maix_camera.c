@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "bsp/esp32_p4_eye.h"
+#include "driver/i2c_master.h"
 #include "driver/jpeg_encode.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -33,11 +34,17 @@ static const char *TAG = "maix_cam";
 
 static maix_cam_status_t s_st = {
     .zoom = 1.0f,
+    .exposure_us = 16667,
     .status = "Initializing MIPI-CSI...",
 };
 
 static SemaphoreHandle_t s_frame_lock = NULL;
 static SemaphoreHandle_t s_jpg_lock = NULL;
+static SemaphoreHandle_t s_i2c_lock = NULL;
+static i2c_master_dev_handle_t s_ov_i2c = NULL;
+static volatile bool s_exp_apply_req = false;
+static volatile bool s_exp_auto_eval_req = false;
+static volatile uint32_t s_exp_target_us = 16667;
 static uint16_t *s_raw_frame = NULL;    /* 320x240 RGB565 latest raw sensor frame */
 static uint32_t s_raw_seq = 0;
 
@@ -53,6 +60,175 @@ static int64_t s_last_jpg_us = 0;
 static FILE *s_rec_file = NULL;
 static uint32_t s_photo_idx = 0;
 static uint32_t s_vid_idx = 0;
+
+/* OV2710 hardware I2C/SCCB exposure control (0x36 on BSP I2C bus) */
+#define OV2710_I2C_ADDR    0x36
+#define OV2710_REG_EXP_H   0x3500
+#define OV2710_REG_EXP_M   0x3501
+#define OV2710_REG_EXP_L   0x3502
+#define OV2710_REG_AEC_MAN 0x3503
+#define OV2710_REG_VTS_H   0x380E
+#define OV2710_REG_VTS_L   0x380F
+#define OV2710_VTS_DEFAULT 1322
+
+static const uint32_t k_exp_steps_us[] = {
+       250,    /* 1/4000s */
+       350,    /* 1/2800s */
+       500,    /* 1/2000s */
+       700,    /* 1/1400s */
+      1000,    /* 1/1000s */
+      1500,    /* 1/660s  */
+      2000,    /* 1/500s  */
+      3000,    /* 1/330s  */
+      4000,    /* 1/250s  */
+      6000,    /* 1/160s  */
+      8000,    /* 1/125s  */
+     11111,    /* 1/90s   */
+     16667,    /* 1/60s   */
+     22222,    /* 1/45s   */
+     33333,    /* 1/30s   */
+     40000,    /* 1/25s   */
+     66667,    /* 1/15s   */
+    125000,    /* 1/8s    */
+    250000,    /* 1/4s    */
+    500000,    /* 1/2s    */
+};
+static const int k_exp_step_count = (int)(sizeof(k_exp_steps_us) / sizeof(k_exp_steps_us[0]));
+static int s_exp_idx = 12; /* Default index -> 1/60s (16667 us) */
+
+static esp_err_t ov_write_reg(uint16_t reg, uint8_t val)
+{
+    if (!s_ov_i2c) return ESP_ERR_INVALID_STATE;
+    uint8_t buf[3] = {(uint8_t)(reg >> 8), (uint8_t)(reg & 0xFF), val};
+    return i2c_master_transmit(s_ov_i2c, buf, sizeof(buf), 50);
+}
+
+static esp_err_t ov_read_reg(uint16_t reg, uint8_t *val)
+{
+    if (!s_ov_i2c || !val) return ESP_ERR_INVALID_STATE;
+    uint8_t addr[2] = {(uint8_t)(reg >> 8), (uint8_t)(reg & 0xFF)};
+    return i2c_master_transmit_receive(s_ov_i2c, addr, sizeof(addr), val, 1, 50);
+}
+
+static float ov_tline_us(void)
+{
+    return (s_st.sensor_h == 720) ? 26.666f : 30.222f;
+}
+
+static int find_nearest_exp_idx(uint32_t us)
+{
+    int best = 0;
+    float log_u = logf((float)(us > 0 ? us : 1));
+    float best_d = fabsf(log_u - logf((float)k_exp_steps_us[0]));
+    for (int i = 1; i < k_exp_step_count; i++) {
+        float d = fabsf(log_u - logf((float)k_exp_steps_us[i]));
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static uint32_t ov_read_exposure_us_locked(void)
+{
+    uint8_t h = 0, m = 0, l = 0;
+    if (ov_read_reg(OV2710_REG_EXP_H, &h) != ESP_OK ||
+        ov_read_reg(OV2710_REG_EXP_M, &m) != ESP_OK ||
+        ov_read_reg(OV2710_REG_EXP_L, &l) != ESP_OK) {
+        return s_st.exposure_us;
+    }
+    uint32_t exp_reg = ((uint32_t)(h & 0x0F) << 16) | ((uint32_t)m << 8) | (uint32_t)l;
+    float lines = (float)exp_reg / 16.0f;
+    uint32_t us = (uint32_t)(lines * ov_tline_us() + 0.5f);
+    return us > 100 ? us : 250;
+}
+
+static void ov_apply_manual_exposure(uint32_t us)
+{
+    if (!s_i2c_lock) return;
+    xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+    if (s_ov_i2c) {
+        float tline = ov_tline_us();
+        uint32_t lines = (uint32_t)((float)us / tline + 0.5f);
+        if (lines < 4) lines = 4;
+        if (lines > 18000) lines = 18000;
+        uint32_t vts = (lines + 12 > OV2710_VTS_DEFAULT) ? (lines + 12) : OV2710_VTS_DEFAULT;
+        if (vts > 0x7FFF) vts = 0x7FFF;
+        uint32_t exp_reg = lines << 4;
+
+        /* Lock manual AEC + manual AGC so sensor holds gain steady while shutter changes */
+        ov_write_reg(OV2710_REG_VTS_H, (uint8_t)((vts >> 8) & 0xFF));
+        ov_write_reg(OV2710_REG_VTS_L, (uint8_t)(vts & 0xFF));
+        ov_write_reg(OV2710_REG_AEC_MAN, 0x03);
+        ov_write_reg(OV2710_REG_EXP_H, (uint8_t)((exp_reg >> 16) & 0x0F));
+        ov_write_reg(OV2710_REG_EXP_M, (uint8_t)((exp_reg >> 8) & 0xFF));
+        ov_write_reg(OV2710_REG_EXP_L, (uint8_t)(exp_reg & 0xFF));
+    }
+    s_st.exposure_us = us;
+    s_st.exp_manual = true;
+    xSemaphoreGive(s_i2c_lock);
+}
+
+static void ov_enable_auto_aec(void)
+{
+    if (!s_i2c_lock) return;
+    xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+    if (s_ov_i2c) {
+        ov_write_reg(OV2710_REG_VTS_H, (uint8_t)((OV2710_VTS_DEFAULT >> 8) & 0xFF));
+        ov_write_reg(OV2710_REG_VTS_L, (uint8_t)(OV2710_VTS_DEFAULT & 0xFF));
+        ov_write_reg(OV2710_REG_AEC_MAN, 0x00);
+    }
+    xSemaphoreGive(s_i2c_lock);
+}
+
+static void evaluate_frame_exposure_optimum(const uint16_t *fb, uint16_t w, uint16_t h)
+{
+    /* Compute scene mean luminance + clipped highlight ratio on center-weighted 320x240 frame */
+    uint64_t sum_y = 0;
+    uint32_t cnt = 0, hi_clip = 0;
+    for (uint16_t y = 20; y < h - 20; y += 2) {
+        const uint16_t *row = fb + (size_t)y * w;
+        for (uint16_t x = 40; x < w - 40; x += 2) {
+            uint16_t p = row[x];
+            int r = (p >> 8) & 0xF8;
+            int g = (p >> 3) & 0xFC;
+            int b = (p << 3) & 0xF8;
+            int luma = (r * 77 + g * 150 + b * 29) >> 8;
+            sum_y += (uint64_t)luma;
+            if (luma >= 242) hi_clip++;
+            cnt++;
+        }
+    }
+    float mean_y = cnt > 0 ? (float)sum_y / (float)cnt : 120.0f;
+    float hi_pct = cnt > 0 ? (100.0f * (float)hi_clip / (float)cnt) : 0.0f;
+
+    uint32_t cur_us = s_st.exposure_us;
+    if (s_i2c_lock) {
+        xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+        if (s_ov_i2c) cur_us = ov_read_exposure_us_locked();
+        xSemaphoreGive(s_i2c_lock);
+    }
+
+    /* Evaluate optimal exposure targeting balanced mid-tone luminance (~118) without blown highlights */
+    float corr = 118.0f / (mean_y > 16.0f ? mean_y : 16.0f);
+    if (hi_pct > 5.0f) corr *= 0.72f;
+    else if (hi_pct > 2.5f) corr *= 0.85f;
+    if (corr < 0.45f) corr = 0.45f;
+    if (corr > 2.20f) corr = 2.20f;
+
+    uint32_t opt_us = (uint32_t)((float)cur_us * corr + 0.5f);
+    if (opt_us < k_exp_steps_us[0]) opt_us = k_exp_steps_us[0];
+    if (opt_us > k_exp_steps_us[k_exp_step_count - 1]) opt_us = k_exp_steps_us[k_exp_step_count - 1];
+
+    s_exp_idx = find_nearest_exp_idx(opt_us);
+    uint32_t snapped_us = k_exp_steps_us[s_exp_idx];
+    ov_apply_manual_exposure(snapped_us);
+    s_st.exp_manual = false;
+    s_st.exp_evaluating = false;
+    ESP_LOGI(TAG, "Auto-evaluated optimum exposure: meanY=%.1f hi=%.1f%% cur=%luus -> opt=%luus",
+             mean_y, hi_pct, (unsigned long)cur_us, (unsigned long)snapped_us);
+}
 
 static esp_err_t init_hw_jpeg(void)
 {
@@ -127,9 +303,9 @@ static void apply_hq_edge_residual_sr(uint16_t *fb, uint16_t w, uint16_t h)
             uint16_t p10 = curr_row[x - 1], p11 = curr_row[x], p12 = curr_row[x + 1];
             uint16_t p20 = next_row[x - 1], p21 = next_row[x], p22 = next_row[x + 1];
 
-            /* Fast luma approximation in 0..252 from green + red/blue */
+            /* Fast luma approximation in 0..252 from green channel */
             int y00 = ((p00 >> 3) & 0xFC), y01 = ((p01 >> 3) & 0xFC), y02 = ((p02 >> 3) & 0xFC);
-            int y10 = ((p10 >> 3) & 0xFC), y11 = ((p11 >> 3) & 0xFC), y12 = ((p12 >> 3) & 0xFC);
+            int y10 = ((p10 >> 3) & 0xFC),                            y12 = ((p12 >> 3) & 0xFC);
             int y20 = ((p20 >> 3) & 0xFC), y21 = ((p21 >> 3) & 0xFC), y22 = ((p22 >> 3) & 0xFC);
 
             /* Directional gradients (horizontal, vertical, diagonals) */
@@ -211,7 +387,7 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
                               float zoom, maix_cam_sr_mode_t sr_mode, bool hflip, bool vflip)
 {
     if (zoom < 1.0f) zoom = 1.0f;
-    if (zoom > 6.0f) zoom = 6.0f;
+    if (zoom > 20.0f) zoom = 20.0f;
 
     /* Aspect-preserving center crop */
     float src_aspect = (float)sw / (float)sh;
@@ -225,13 +401,16 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
     }
     cw /= zoom;
     ch /= zoom;
+    if (cw < 8.0f) cw = 8.0f;
+    if (ch < 6.0f) ch = 6.0f;
 
-    int x0 = (int)((sw - cw) * 0.5f);
-    int y0 = (int)((sh - ch) * 0.5f);
-    int icw = (int)cw;
-    int ich = (int)ch;
-    if (icw < 16) icw = 16;
-    if (ich < 16) ich = 16;
+    /* Q16 fixed-point crop origin and step for sub-pixel accuracy up to 20x zoom */
+    float fx0 = ((float)sw - cw) * 0.5f;
+    float fy0 = ((float)sh - ch) * 0.5f;
+    int32_t base_x = (int32_t)(fx0 * 65536.0f);
+    int32_t base_y = (int32_t)(fy0 * 65536.0f);
+    int32_t step_x = (int32_t)((cw * 65536.0f) / (float)dw);
+    int32_t step_y = (int32_t)((ch * 65536.0f) / (float)dh);
 
     /* Only activate AI resolution enhancement when actually zooming in (> 1.01x) */
     bool enhance = (zoom > 1.01f) && (sr_mode != MAIX_CAM_SR_NONE);
@@ -239,16 +418,12 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
     if (enhance && sr_mode == MAIX_CAM_SR_HQ) {
         /* Step 2 (HQ): 4x4 Catmull-Rom bicubic upscaling + edge-directed residual SR */
         init_cubic_lut();
-        int32_t step_x = ((int32_t)icw << 8) / dw;
-        int32_t step_y = ((int32_t)ich << 8) / dh;
-        int32_t base_x = (int32_t)x0 << 8;
-        int32_t base_y = (int32_t)y0 << 8;
 
         for (uint16_t y = 0; y < dh; y++) {
             uint16_t dy = vflip ? (uint16_t)(dh - 1 - y) : y;
             int32_t fy_fp = base_y + (int32_t)dy * step_y;
-            int sy = fy_fp >> 8;
-            int py = (fy_fp >> 3) & 31;
+            int sy = fy_fp >> 16;
+            int py = (fy_fp >> 11) & 31;
             const int16_t *wy = s_cubic_lut[py];
 
             const uint16_t *rows[4];
@@ -261,8 +436,8 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
             for (uint16_t x = 0; x < dw; x++) {
                 uint16_t dx = hflip ? (uint16_t)(dw - 1 - x) : x;
                 int32_t fx_fp = base_x + (int32_t)dx * step_x;
-                int sx = fx_fp >> 8;
-                int px = (fx_fp >> 3) & 31;
+                int sx = fx_fp >> 16;
+                int px = (fx_fp >> 11) & 31;
                 const int16_t *wx = s_cubic_lut[px];
 
                 int sx_idx[4];
@@ -299,17 +474,12 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
 
     if (enhance && sr_mode == MAIX_CAM_SR_FAST) {
         /* Step 1 (FAST): Fixed-point bilinear upscaling + inline 1D edge detail boost (~1ms) */
-        int32_t step_x = ((int32_t)icw << 8) / dw;
-        int32_t step_y = ((int32_t)ich << 8) / dh;
-        int32_t base_x = (int32_t)x0 << 8;
-        int32_t base_y = (int32_t)y0 << 8;
-
         for (uint16_t y = 0; y < dh; y++) {
             uint16_t dy = vflip ? (uint16_t)(dh - 1 - y) : y;
             int32_t fy_fp = base_y + (int32_t)dy * step_y;
-            int sy0 = clamp_cam(fy_fp >> 8, 0, (int)sh - 1);
+            int sy0 = clamp_cam(fy_fp >> 16, 0, (int)sh - 1);
             int sy1 = (sy0 + 1 < sh) ? (sy0 + 1) : sy0;
-            int wy1 = fy_fp & 0xFF;
+            int wy1 = (fy_fp >> 8) & 0xFF;
             int wy0 = 256 - wy1;
 
             const uint16_t *r0 = src + (size_t)sy0 * sw;
@@ -320,9 +490,9 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
             for (uint16_t x = 0; x < dw; x++) {
                 uint16_t dx = hflip ? (uint16_t)(dw - 1 - x) : x;
                 int32_t fx_fp = base_x + (int32_t)dx * step_x;
-                int sx0 = clamp_cam(fx_fp >> 8, 0, (int)sw - 1);
+                int sx0 = clamp_cam(fx_fp >> 16, 0, (int)sw - 1);
                 int sx1 = (sx0 + 1 < sw) ? (sx0 + 1) : sx0;
-                int wx1 = fx_fp & 0xFF;
+                int wx1 = (fx_fp >> 8) & 0xFF;
                 int wx0 = 256 - wx1;
 
                 uint16_t p00 = r0[sx0], p01 = r0[sx1];
@@ -353,19 +523,15 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
         return;
     }
 
-    /* Default (NONE): fast nearest-neighbor crop/scale */
+    /* Default (NONE): fast nearest-neighbor crop/scale in Q16 */
     for (uint16_t y = 0; y < dh; y++) {
         uint16_t dy = vflip ? (uint16_t)(dh - 1 - y) : y;
-        int sy = y0 + (int)(((uint32_t)dy * (uint32_t)ich) / dh);
-        if (sy < 0) sy = 0;
-        if (sy >= sh) sy = sh - 1;
+        int sy = clamp_cam((base_y + (int32_t)dy * step_y) >> 16, 0, (int)sh - 1);
         const uint16_t *srow = src + (size_t)sy * sw;
         uint16_t *drow = dst + (size_t)y * dw;
         for (uint16_t x = 0; x < dw; x++) {
             uint16_t dx = hflip ? (uint16_t)(dw - 1 - x) : x;
-            int sx = x0 + (int)(((uint32_t)dx * (uint32_t)icw) / dw);
-            if (sx < 0) sx = 0;
-            if (sx >= sw) sx = sw - 1;
+            int sx = clamp_cam((base_x + (int32_t)dx * step_x) >> 16, 0, (int)sw - 1);
             drow[x] = srow[sx];
         }
     }
@@ -480,10 +646,36 @@ static void cam_capture_task(void *arg)
     s_st.streaming = true;
     snprintf(s_st.status, sizeof(s_st.status), "MIPI-CSI %ux%u", sw, sh);
 
+    /* Attach thread-safe I2C device handle to OV2710 (0x36) for hardware exposure control */
+    i2c_master_bus_handle_t i2c_bus = bsp_i2c_get_handle();
+    if (i2c_bus) {
+        const i2c_device_config_t ov_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = OV2710_I2C_ADDR,
+            .scl_speed_hz = 400000,
+        };
+        if (i2c_master_bus_add_device(i2c_bus, &ov_cfg, &s_ov_i2c) == ESP_OK) {
+            ESP_LOGI(TAG, "OV2710 hardware exposure I2C handle ready (0x%02X)", OV2710_I2C_ADDR);
+        }
+    }
+
     int64_t fps_t0 = esp_timer_get_time();
     uint32_t fps_frames = 0;
+    int auto_eval_settle = 0;
 
     while (1) {
+        /* Handle queued hardware exposure updates cleanly from the camera task */
+        if (s_exp_auto_eval_req) {
+            s_exp_auto_eval_req = false;
+            ov_enable_auto_aec();
+            auto_eval_settle = 8; /* Let sensor AEC/AGC converge over ~8 frames */
+        } else if (s_exp_apply_req) {
+            s_exp_apply_req = false;
+            auto_eval_settle = 0;
+            s_st.exp_evaluating = false;
+            ov_apply_manual_exposure(s_exp_target_us);
+        }
+
         struct v4l2_buffer b = {0};
         b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         b.memory = V4L2_MEMORY_MMAP;
@@ -499,6 +691,12 @@ static void cam_capture_task(void *arg)
                               s_st.zoom, s_st.sr_mode, s_st.hflip, s_st.vflip);
             s_raw_seq++;
             s_st.frame_count++;
+            if (auto_eval_settle > 0) {
+                auto_eval_settle--;
+                if (auto_eval_settle == 0) {
+                    evaluate_frame_exposure_optimum(s_raw_frame, MAIX_CAM_W, MAIX_CAM_H);
+                }
+            }
             xSemaphoreGive(s_frame_lock);
         }
 
@@ -519,6 +717,7 @@ esp_err_t maix_cam_init(void)
     if (s_frame_lock) return ESP_OK;
     s_frame_lock = xSemaphoreCreateMutex();
     s_jpg_lock = xSemaphoreCreateMutex();
+    s_i2c_lock = xSemaphoreCreateMutex();
     s_raw_frame = (uint16_t *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, sizeof(uint16_t),
                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_raw_frame) return ESP_ERR_NO_MEM;
@@ -537,14 +736,99 @@ void maix_cam_get_status(maix_cam_status_t *out)
     if (out) *out = s_st;
 }
 
+/* Exact symmetric exponential zoom steps from 1.00x to 20.00x (ratio 20^(1/19) ~= 1.1708 per step) */
+static const float k_zoom_steps[] = {
+     1.00f,  1.17f,  1.37f,  1.61f,  1.88f,
+     2.20f,  2.58f,  3.02f,  3.53f,  4.14f,
+     4.84f,  5.67f,  6.64f,  7.77f,  9.10f,
+    10.65f, 12.47f, 14.60f, 17.09f, 20.00f,
+};
+static const int k_zoom_step_count = (int)(sizeof(k_zoom_steps) / sizeof(k_zoom_steps[0]));
+static int s_zoom_idx = 0;
+
 void maix_cam_set_zoom(float zoom)
 {
     if (zoom < 1.0f) zoom = 1.0f;
-    if (zoom > 6.0f) zoom = 6.0f;
+    if (zoom > 20.0f) zoom = 20.0f;
     s_st.zoom = zoom;
+    /* Keep discrete step index synchronized with nearest exponential step */
+    int best = 0;
+    float best_d = fabsf(zoom - k_zoom_steps[0]);
+    for (int i = 1; i < k_zoom_step_count; i++) {
+        float d = fabsf(zoom - k_zoom_steps[i]);
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    s_zoom_idx = best;
+}
+
+void maix_cam_zoom_step(int delta)
+{
+    int nxt = s_zoom_idx + delta;
+    if (nxt < 0) nxt = 0;
+    if (nxt >= k_zoom_step_count) nxt = k_zoom_step_count - 1;
+    s_zoom_idx = nxt;
+    s_st.zoom = k_zoom_steps[s_zoom_idx];
 }
 
 float maix_cam_get_zoom(void) { return s_st.zoom; }
+
+void maix_cam_exposure_step(int delta)
+{
+    if (delta == 0) return;
+    /* Sync index from current hardware exposure on first manual step */
+    if (!s_st.exp_manual && s_i2c_lock && s_ov_i2c) {
+        xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+        uint32_t cur = ov_read_exposure_us_locked();
+        xSemaphoreGive(s_i2c_lock);
+        s_exp_idx = find_nearest_exp_idx(cur);
+    }
+    int nxt = s_exp_idx + (delta > 0 ? 1 : -1);
+    if (nxt < 0) nxt = 0;
+    if (nxt >= k_exp_step_count) nxt = k_exp_step_count - 1;
+    s_exp_idx = nxt;
+    s_exp_target_us = k_exp_steps_us[s_exp_idx];
+    s_st.exposure_us = s_exp_target_us;
+    s_st.exp_manual = true;
+    s_st.exp_evaluating = false;
+    s_exp_apply_req = true;
+}
+
+void maix_cam_exposure_auto_eval(void)
+{
+    if (!s_st.initialized) {
+        /* Fallback when running synthetic pattern without sensor */
+        s_exp_idx = 12;
+        s_st.exposure_us = k_exp_steps_us[s_exp_idx];
+        s_st.exp_manual = false;
+        s_st.exp_evaluating = false;
+        return;
+    }
+    s_st.exp_evaluating = true;
+    s_exp_auto_eval_req = true;
+}
+
+uint32_t maix_cam_get_exposure_us(void) { return s_st.exposure_us; }
+bool maix_cam_is_exposure_evaluating(void) { return s_st.exp_evaluating; }
+
+void maix_cam_format_exposure(uint32_t us, char *out, size_t out_cap)
+{
+    if (!out || out_cap == 0) return;
+    if (us == 0) {
+        snprintf(out, out_cap, "AUTO");
+    } else if (us < 500000) {
+        uint32_t denom = (uint32_t)((1000000.0f / (float)us) + 0.5f);
+        if (denom >= 2) {
+            snprintf(out, out_cap, "1/%lus", (unsigned long)denom);
+        } else {
+            snprintf(out, out_cap, "%.2fs", (float)us / 1000000.0f);
+        }
+    } else {
+        snprintf(out, out_cap, "%.1fs", (float)us / 1000000.0f);
+    }
+}
 
 void maix_cam_set_sr_mode(maix_cam_sr_mode_t mode)
 {

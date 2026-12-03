@@ -28,6 +28,10 @@ static lv_indev_t *s_indev_enc = NULL; /* Top rotary wheel (GPIO 48/47 + press G
 static lv_indev_t *s_indev_btn = NULL; /* 3 side buttons next to display (GPIO 3/4/5) */
 static volatile maix_app_id_t s_cur_app = MAIX_APP_LAUNCHER;
 static volatile int s_sub_mode = 0; /* Preset/submode toggled via encoder inside apps */
+static volatile bool s_cam_wheel_exp_mode = false; /* false=Zoom, true=Exposure (Belichtungszeit) */
+static int s_enc_click_cnt = 0;
+static int64_t s_enc_last_click_us = 0;
+static bool s_was_exp_eval = false;
 static int64_t s_cam_toast_until_us = 0;
 static char s_cam_toast[48] = {0};
 
@@ -39,6 +43,9 @@ static lv_image_dsc_t s_cam_img_dsc;
 /* UI widgets */
 static lv_obj_t *s_scr_launcher = NULL;
 static lv_obj_t *s_lbl_status_top = NULL;
+static lv_obj_t *s_btn_hotspot = NULL;
+static lv_obj_t *s_lbl_hotspot_title = NULL;
+static lv_obj_t *s_lbl_hotspot_sub = NULL;
 static lv_obj_t *s_scr_live = NULL;
 static lv_obj_t *s_img_live = NULL;
 static lv_obj_t *s_lbl_live_hud = NULL;
@@ -124,6 +131,25 @@ static void style_btn(lv_obj_t *btn, uint32_t bg_hex)
     lv_obj_set_style_pad_hor(btn, 10, 0);
 }
 
+static void update_hotspot_btn_ui(void)
+{
+    static int s_last_state = -1;
+    if (!s_btn_hotspot || !s_lbl_hotspot_title || !s_lbl_hotspot_sub) return;
+    int on = maix_wifi_is_ap_enabled() ? 1 : 0;
+    if (on == s_last_state) return;
+    s_last_state = on;
+    lv_label_set_text(s_lbl_hotspot_title, on ? "WLAN Hotspot: ON" : "WLAN Hotspot: OFF");
+    lv_label_set_text(s_lbl_hotspot_sub, on ? "192.168.4.1 Full-Screen" : "Press to start SoftAP");
+    lv_obj_set_style_bg_color(s_btn_hotspot, lv_color_hex(on ? 0x0F5132 : 0x2D2A32), 0);
+}
+
+static void on_hotspot_toggle_click(lv_event_t *e)
+{
+    (void)e;
+    maix_wifi_set_ap_enabled(!maix_wifi_is_ap_enabled());
+    update_hotspot_btn_ui();
+}
+
 static void on_launcher_item_click(lv_event_t *e)
 {
     maix_app_id_t target = (maix_app_id_t)(intptr_t)lv_event_get_user_data(e);
@@ -144,14 +170,16 @@ static void on_live_action_click(lv_event_t *e)
             if (pct == 0) snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: OFF");
             s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
         } else {
-            /* Top wheel press (GPIO 2): capture photo */
-            char path[96] = {0};
-            if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
-                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved photo!");
-            } else {
-                snprintf(s_cam_toast, sizeof(s_cam_toast), "Snap failed");
+            /* Top wheel press (GPIO 2): 1x=Snap Photo, 2x=Switch Wheel (Zoom/Exposure), 3x=Auto Optimum Exposure */
+            s_enc_click_cnt++;
+            s_enc_last_click_us = esp_timer_get_time();
+            if (s_enc_click_cnt >= 3) {
+                s_enc_click_cnt = 0;
+                maix_cam_exposure_auto_eval();
+                s_was_exp_eval = true;
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Auto Exposure Eval...");
+                s_cam_toast_until_us = esp_timer_get_time() + 1800000LL;
             }
-            s_cam_toast_until_us = esp_timer_get_time() + 1500000LL;
         }
     } else if (app == MAIX_APP_BLOBS) {
         s_sub_mode = (s_sub_mode + 1) & 3;
@@ -194,10 +222,14 @@ static void on_live_key(lv_event_t *e)
                 s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
             }
         } else {
-            /* Top wheel rotation (GPIO 48/47): digital zoom 1.0x .. 6.0x */
-            float z = maix_cam_get_zoom();
-            if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_set_zoom(z + 0.25f);
-            else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_set_zoom(z - 0.25f);
+            /* Top wheel rotation (GPIO 48/47): Zoom (state 1) or Belichtungszeit/Exposure (state 2) */
+            if (s_cam_wheel_exp_mode) {
+                if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_exposure_step(+1);
+                else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_exposure_step(-1);
+            } else {
+                if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_zoom_step(+1);
+                else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_zoom_step(-1);
+            }
         }
     } else if (s_cur_app == MAIX_APP_BLOBS) {
         if (key == LV_KEY_RIGHT || key == LV_KEY_UP) s_sub_mode = (s_sub_mode + 1) & 3;
@@ -416,6 +448,25 @@ static void build_launcher_screen(void)
 
         lv_obj_add_event_cb(btn, on_launcher_item_click, LV_EVENT_CLICKED, (void *)(intptr_t)items[i].id);
     }
+
+    /* Lowest menu item: WLAN Hotspot ON/OFF toggle (full-screen live stream at 192.168.4.1) */
+    s_btn_hotspot = lv_button_create(list);
+    lv_obj_set_width(s_btn_hotspot, 224);
+    style_btn(s_btn_hotspot, 0x0F5132);
+    lv_obj_set_flex_flow(s_btn_hotspot, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_btn_hotspot, 2, 0);
+
+    s_lbl_hotspot_title = lv_label_create(s_btn_hotspot);
+    lv_obj_set_style_text_color(s_lbl_hotspot_title, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_lbl_hotspot_title, &lv_font_montserrat_16, 0);
+
+    s_lbl_hotspot_sub = lv_label_create(s_btn_hotspot);
+    lv_obj_set_style_text_color(s_lbl_hotspot_sub, lv_color_hex(0xB8C7E0), 0);
+    lv_obj_set_style_text_font(s_lbl_hotspot_sub, &lv_font_montserrat_12, 0);
+
+    update_hotspot_btn_ui();
+    lv_obj_add_event_cb(s_btn_hotspot, on_hotspot_toggle_click, LV_EVENT_CLICKED, NULL);
+
     lv_obj_set_user_data(s_scr_launcher, list);
 }
 
@@ -573,7 +624,42 @@ static void ui_timer_cb(lv_timer_t *t)
     (void)t;
     if (s_ui_switch_req) {
         s_ui_switch_req = false;
+        s_enc_click_cnt = 0;
         apply_screen_switch_locked(s_ui_switch_target);
+    }
+
+    /* Resolve single vs double press on top rotary wheel in Camera & Rec (340ms multi-click window) */
+    if (s_cur_app == MAIX_APP_CAMERA && s_enc_click_cnt > 0 &&
+        (esp_timer_get_time() - s_enc_last_click_us) >= 340000LL) {
+        int cnt = s_enc_click_cnt;
+        s_enc_click_cnt = 0;
+        if (cnt == 1) {
+            char path[96] = {0};
+            if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved photo!");
+            } else {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Snap failed");
+            }
+            s_cam_toast_until_us = esp_timer_get_time() + 1500000LL;
+        } else if (cnt == 2) {
+            s_cam_wheel_exp_mode = !s_cam_wheel_exp_mode;
+            char eb[16];
+            maix_cam_format_exposure(maix_cam_get_exposure_us(), eb, sizeof(eb));
+            if (s_cam_wheel_exp_mode) {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Wheel: Exposure (%s)", eb);
+            } else {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Wheel: Zoom (%.2fx)", maix_cam_get_zoom());
+            }
+            s_cam_toast_until_us = esp_timer_get_time() + 1400000LL;
+        }
+    }
+
+    if (s_was_exp_eval && !maix_cam_is_exposure_evaluating()) {
+        s_was_exp_eval = false;
+        char eb[16];
+        maix_cam_format_exposure(maix_cam_get_exposure_us(), eb, sizeof(eb));
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "Optimum Exp: %s", eb);
+        s_cam_toast_until_us = esp_timer_get_time() + 1600000LL;
     }
 
     if (s_cur_app == MAIX_APP_LAUNCHER && s_lbl_status_top) {
@@ -582,9 +668,10 @@ static void ui_timer_cb(lv_timer_t *t)
         int bp = maix_hw_battery_pct();
         char buf[64];
         snprintf(buf, sizeof(buf), "MaixOS | %s | %d%%",
-                 wst.sta_connected ? wst.sta_ip : (wst.ap_active ? "192.168.4.1" : "NoWiFi"),
+                 wst.sta_connected ? wst.sta_ip : (wst.ap_active ? "192.168.4.1" : "AP OFF"),
                  bp >= 0 ? bp : 100);
         lv_label_set_text(s_lbl_status_top, buf);
+        update_hotspot_btn_ui();
     } else if (s_cur_app == MAIX_APP_BLE && s_lbl_ble_status) {
         maix_ble_status_t bst;
         maix_ble_get_status(&bst);
@@ -668,11 +755,14 @@ static void vision_worker_task(void *arg)
     while (1) {
         maix_app_id_t app = s_cur_app;
         if (app == MAIX_APP_LAUNCHER || app == MAIX_APP_PY_APPS || app == MAIX_APP_BLE || app == MAIX_APP_WEB_INFO) {
-            /* Keep background JPEG streamer alive at ~5 fps while in launcher */
+            /* Stream smoothly (~20fps) when WLAN Hotspot is ON, or low-rate (~5fps) when OFF */
             if (maix_cam_read_rgb565(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 100)) {
+                if (maix_cam_get_xor_contrast()) {
+                    maix_cv_apply_xor_contrast(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
+                }
                 maix_cam_publish_display_frame(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
             }
-            vTaskDelay(pdMS_TO_TICKS(180));
+            vTaskDelay(pdMS_TO_TICKS(maix_wifi_is_ap_enabled() ? 35 : 180));
             continue;
         }
         if (app == MAIX_APP_PY_LIVE) {
@@ -729,13 +819,27 @@ static void vision_worker_task(void *arg)
                 snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
             } else {
                 int lpct = maix_hw_get_led_pct();
-                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
-                         "%.2fx %s%s LED:%d%% SR:%s",
-                         maix_cam_get_zoom(),
-                         maix_cam_get_xor_contrast() ? "XOR " : "",
-                         maix_cam_is_recording() ? "REC" : "",
-                         lpct,
-                         maix_cam_sr_mode_name(maix_cam_get_sr_mode()));
+                float z = maix_cam_get_zoom();
+                char zbuf[12], ebuf[16];
+                snprintf(zbuf, sizeof(zbuf), z >= 10.0f ? "%.1fx" : "%.2fx", z);
+                if (maix_cam_is_exposure_evaluating()) {
+                    snprintf(ebuf, sizeof(ebuf), "EVAL");
+                } else {
+                    maix_cam_format_exposure(maix_cam_get_exposure_us(), ebuf, sizeof(ebuf));
+                }
+                if (s_cam_wheel_exp_mode) {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                             "%s [%s] %sL:%d%% %s",
+                             zbuf, ebuf,
+                             maix_cam_get_xor_contrast() ? "X " : "",
+                             lpct, maix_cam_sr_mode_name(maix_cam_get_sr_mode()));
+                } else {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                             "[%s] %s %sL:%d%% %s",
+                             zbuf, ebuf,
+                             maix_cam_get_xor_contrast() ? "X " : "",
+                             lpct, maix_cam_sr_mode_name(maix_cam_get_sr_mode()));
+                }
             }
         } else if (app == MAIX_APP_FACE_AI) {
             maix_ai_det_t dets[8];

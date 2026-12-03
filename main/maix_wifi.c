@@ -17,6 +17,7 @@ static const char *TAG = "maix_wifi";
 
 static SemaphoreHandle_t s_lock = NULL;
 static maix_wifi_status_t s_st = {
+    .ap_enabled = true,
     .status = "Starting ESP32-C6 Wi-Fi 6...",
     .ap_ip = "192.168.4.1",
 };
@@ -51,6 +52,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             strlcpy(s_st.ap_ip, "192.168.4.1", sizeof(s_st.ap_ip));
             if (!s_st.sta_connected) {
                 snprintf(s_st.status, sizeof(s_st.status), "AP: %.24s (192.168.4.1)", s_st.ap_ssid);
+            }
+            xSemaphoreGive(s_lock);
+        } else if (id == WIFI_EVENT_AP_STOP) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_st.ap_active = false;
+            if (!s_st.sta_connected) {
+                snprintf(s_st.status, sizeof(s_st.status), "Hotspot OFF");
             }
             xSemaphoreGive(s_lock);
         }
@@ -123,9 +131,12 @@ static void wifi_init_task(void *arg)
         sta_cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
     }
 
+    bool want_ap = s_st.ap_enabled;
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(want_ap ? WIFI_MODE_APSTA : WIFI_MODE_STA));
+    if (want_ap) {
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+    }
     if (mcfg->wifi_ssid[0] != '\0') {
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
     }
@@ -225,4 +236,56 @@ int maix_wifi_scan(maix_wifi_ap_t *out_aps, int max_aps)
     }
     free(recs);
     return (int)n;
+}
+
+esp_err_t maix_wifi_set_ap_enabled(bool enable)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_st.ap_enabled = enable;
+    bool inited = s_st.initialized;
+    xSemaphoreGive(s_lock);
+
+    if (!inited) return ESP_OK;
+
+    if (enable) {
+        maix_cfg_t *mcfg = maix_cfg_get();
+        wifi_config_t ap_cfg = {0};
+        strlcpy((char *)ap_cfg.ap.ssid, mcfg->ap_ssid, sizeof(ap_cfg.ap.ssid));
+        ap_cfg.ap.ssid_len = (uint8_t)strlen((char *)ap_cfg.ap.ssid);
+        strlcpy((char *)ap_cfg.ap.password, mcfg->ap_pass, sizeof(ap_cfg.ap.password));
+        ap_cfg.ap.channel = 6;
+        ap_cfg.ap.max_connection = 4;
+        ap_cfg.ap.authmode = strlen(mcfg->ap_pass) >= 8 ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+
+        esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (err != ESP_OK) return err;
+        err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+        if (err != ESP_OK) return err;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_st.ap_active = true;
+        strlcpy(s_st.ap_ip, "192.168.4.1", sizeof(s_st.ap_ip));
+        if (!s_st.sta_connected) {
+            snprintf(s_st.status, sizeof(s_st.status), "AP: %.24s (192.168.4.1)", s_st.ap_ssid);
+        }
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "WLAN Hotspot ON (%s @ 192.168.4.1)", mcfg->ap_ssid);
+        return ESP_OK;
+    } else {
+        esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err != ESP_OK) return err;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_st.ap_active = false;
+        if (!s_st.sta_connected) {
+            snprintf(s_st.status, sizeof(s_st.status), "Hotspot OFF");
+        }
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "WLAN Hotspot OFF");
+        return ESP_OK;
+    }
+}
+
+bool maix_wifi_is_ap_enabled(void)
+{
+    return s_st.ap_enabled;
 }
