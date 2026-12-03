@@ -72,6 +72,10 @@ void maix_cam_publish_display_frame(const uint16_t *rgb565, uint16_t w, uint16_t
 /* Copy the latest HW-encoded JPEG frame (from published display or raw camera) */
 bool maix_cam_get_latest_jpeg(uint8_t *dst, size_t dst_cap, size_t *out_len);
 
+/* Hardware-encode an arbitrary RGB565 buffer (e.g. 320x240 triangle texture atlas) to JPEG */
+bool maix_cam_encode_jpeg_buf(const uint16_t *rgb565, uint16_t w, uint16_t h,
+                              uint8_t quality, uint8_t *dst, size_t dst_cap, size_t *out_len);
+
 /* Save current frame as JPEG photo to SD/SPIFFS */
 esp_err_t maix_cam_capture_photo(char *out_path, size_t out_path_len);
 

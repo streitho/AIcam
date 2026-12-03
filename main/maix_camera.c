@@ -932,6 +932,36 @@ bool maix_cam_get_latest_jpeg(uint8_t *dst, size_t dst_cap, size_t *out_len)
     return ok;
 }
 
+bool maix_cam_encode_jpeg_buf(const uint16_t *rgb565, uint16_t w, uint16_t h,
+                              uint8_t quality, uint8_t *dst, size_t dst_cap, size_t *out_len)
+{
+    if (!rgb565 || !dst || !out_len || !s_jpg_enc || !s_jpg_lock || !s_jpg_in || !s_jpg_out) return false;
+    size_t bytes = (size_t)w * h * 2;
+    if (bytes > s_jpg_in_cap) return false;
+
+    bool ok = false;
+    if (xSemaphoreTake(s_jpg_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        memcpy(s_jpg_in, rgb565, bytes);
+        jpeg_encode_cfg_t enc_cfg = {
+            .height = h,
+            .width = w,
+            .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+            .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
+            .image_quality = quality > 0 && quality <= 95 ? quality : 80,
+        };
+        uint32_t encoded_len = 0;
+        if (jpeg_encoder_process(s_jpg_enc, &enc_cfg, s_jpg_in, bytes,
+                                 s_jpg_out, (uint32_t)s_jpg_out_cap, &encoded_len) == ESP_OK &&
+            encoded_len > 0 && encoded_len <= dst_cap) {
+            memcpy(dst, s_jpg_out, encoded_len);
+            *out_len = encoded_len;
+            ok = true;
+        }
+        xSemaphoreGive(s_jpg_lock);
+    }
+    return ok;
+}
+
 esp_err_t maix_cam_capture_photo(char *out_path, size_t out_path_len)
 {
     if (!s_jpg_lock || !s_latest_jpg) return ESP_ERR_INVALID_STATE;

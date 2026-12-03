@@ -59,16 +59,19 @@ static const char k_vec3d_html[] =
 "</style></head><body>"
 "<div class='bar'>"
 "<button id='bLive' class='on' onclick='toggleLive()'>Live: ON</button>"
+"<button id='bTex' class='on' onclick='toggleTex()'>Tex: ON</button>"
 "<button id='bImu' onclick='toggleImu()'>Phone IMU: OFF</button>"
-"<button onclick='resetView()'>Reset View</button>"
+"<button onclick='resetView()'>Reset</button>"
 "<button onclick=\"fetch('/api/vec3d/save',{method:'POST'}).then(r=>r.text()).then(alert)\">Save SD</button>"
-"<a class='btn' href='/api/vec3d/model' download='vec3d_model.three.json'>.three.json</a>"
 "<a class='btn' href='/api/vec3d/gltf' download='vec3d_model.gltf'>.gltf</a>"
-"<a class='btn' href='/ide'>Web IDE</a>"
+"<a class='btn' href='/api/vec3d/model' download='vec3d_model.three.json'>.three.json</a>"
+"<a class='btn' href='/api/vec3d/texture.jpg' download='vec3d_tex.jpg'>_tex.jpg</a>"
+"<a class='btn' href='/ide'>IDE</a>"
 "<span id='st'>Loading...</span></div>"
 "<canvas id='c'></canvas><script>"
 "const cv=document.getElementById('c'),ctx=cv.getContext('2d');"
-"let W=0,H=0,nodes=[],edges=[],yaw=0,pitch=0,dist=2.8,drag=false,lx=0,ly=0,live=true,imu=false,imuBase=null;"
+"let W=0,H=0,nodes=[],edges=[],tris=[],yaw=0,pitch=0,dist=2.8,drag=false,lx=0,ly=0,live=true,showTex=true,imu=false,imuBase=null;"
+"const texImg=new Image();let texReady=false;texImg.onload=()=>{texReady=true;};"
 "function resize(){W=cv.width=innerWidth*devicePixelRatio;H=cv.height=innerHeight*devicePixelRatio;}"
 "addEventListener('resize',resize);resize();"
 "cv.onpointerdown=e=>{drag=true;lx=e.clientX;ly=e.clientY;};"
@@ -77,6 +80,7 @@ static const char k_vec3d_html[] =
 "cv.onwheel=e=>{e.preventDefault();dist=Math.max(0.8,Math.min(8,dist+e.deltaY*0.002));};"
 "function resetView(){yaw=0;pitch=0;dist=2.8;imuBase=null;}"
 "function toggleLive(){live=!live;document.getElementById('bLive').textContent='Live: '+(live?'ON':'OFF');document.getElementById('bLive').classList.toggle('on',live);}"
+"function toggleTex(){showTex=!showTex;document.getElementById('bTex').textContent='Tex: '+(showTex?'ON':'OFF');document.getElementById('bTex').classList.toggle('on',showTex);}"
 "async function toggleImu(){"
 "if(!imu&&typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function'){"
 "try{await DeviceOrientationEvent.requestPermission();}catch(e){}}"
@@ -85,8 +89,9 @@ static const char k_vec3d_html[] =
 "if(!imuBase)imuBase={a:e.alpha,b:e.beta||0};"
 "yaw=(e.alpha-imuBase.a)*1.4;pitch=Math.max(-80,Math.min(80,((e.beta||0)-imuBase.b)*1.2));});"
 "async function poll(){if(!live)return;try{const j=await(await fetch('/api/vec3d/model')).json();"
-"nodes=j.nodes||[];edges=j.edges||[];"
-"document.getElementById('st').textContent=`Nodes:${nodes.length} Edges:${edges.length} Y:${yaw.toFixed(0)} P:${pitch.toFixed(0)}`;"
+"nodes=j.nodes||[];edges=j.edges||[];tris=j.triangles||[];"
+"if(j.hasTexture)texImg.src='/api/vec3d/texture.jpg?t='+Date.now();"
+"document.getElementById('st').textContent=`N:${nodes.length} T:${tris.length} Y:${yaw.toFixed(0)} P:${pitch.toFixed(0)}`;"
 "}catch(e){}}"
 "function proj(x,y,z,cx,cy,cz,cyw,syw,cp,sp){"
 "let px=x-cx,py=y-cy,pz=z-cz;"
@@ -94,6 +99,12 @@ static const char k_vec3d_html[] =
 "let y2=py*cp-z1*sp,z2=py*sp+z1*cp+dist;"
 "if(z2<0.2)return null;const f=Math.min(W,H)*0.65/z2;"
 "return [W/2+x1*f,H/2-y2*f,z2];}"
+"function drawTriTex(x0,y0,x1,y1,x2,y2,u0,v0,u1,v1,u2,v2){"
+"const det=(u1-u0)*(v2-v0)-(u2-u0)*(v1-v0);if(Math.abs(det)<1e-3)return;"
+"ctx.save();ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x1,y1);ctx.lineTo(x2,y2);ctx.closePath();ctx.clip();"
+"const a=((x1-x0)*(v2-v0)-(x2-x0)*(v1-v0))/det,b=((x2-x0)*(u1-u0)-(x1-x0)*(u2-u0))/det,c=x0-a*u0-b*v0;"
+"const d=((y1-y0)*(v2-v0)-(y2-y0)*(v1-v0))/det,e=((y2-y0)*(u1-u0)-(y1-y0)*(u2-u0))/det,f=y0-d*u0-e*v0;"
+"ctx.transform(a,d,b,e,c,f);ctx.drawImage(texImg,0,0);ctx.restore();}"
 "function draw(){ctx.fillStyle='#060a16';ctx.fillRect(0,0,W,H);"
 "let cx=0,cy=0,cz=-1.25;if(nodes.length){cz=0;for(const n of nodes){cx+=n[0];cy+=n[1];cz+=n[2];}cx/=nodes.length;cy/=nodes.length;cz/=nodes.length;}"
 "const yr=yaw*Math.PI/180,pr=pitch*Math.PI/180,cyw=Math.cos(yr),syw=Math.sin(yr),cp=Math.cos(pr),sp=Math.sin(pr);"
@@ -103,14 +114,19 @@ static const char k_vec3d_html[] =
 "const c=proj(cx-1.35,cy-0.8,cz+g*0.45,cx,cy,cz,cyw,syw,cp,sp),d=proj(cx+1.35,cy-0.8,cz+g*0.45,cx,cy,cz,cyw,syw,cp,sp);"
 "if(c&&d){ctx.beginPath();ctx.moveTo(c[0],c[1]);ctx.lineTo(d[0],d[1]);ctx.stroke();}}"
 "const P=nodes.map(n=>proj(n[0],n[1],n[2],cx,cy,cz,cyw,syw,cp,sp));"
-"ctx.lineWidth=1.6*devicePixelRatio;"
+"if(showTex&&texReady&&tris.length){"
+"const order=tris.map((t,i)=>({t,z:((P[t[0]]?.[2]||9)+(P[t[1]]?.[2]||9)+(P[t[2]]?.[2]||9))/3})).sort((a,b)=>b.z-a.z);"
+"for(const o of order){const[i0,i1,i2]=o.t;const p0=P[i0],p1=P[i1],p2=P[i2];if(!p0||!p1||!p2)continue;"
+"const n0=nodes[i0],n1=nodes[i1],n2=nodes[i2];"
+"drawTriTex(p0[0],p0[1],p1[0],p1[1],p2[0],p2[1],n0[6],n0[7],n1[6],n1[7],n2[6],n2[7]);}}"
+"ctx.lineWidth=(showTex?0.8:1.6)*devicePixelRatio;"
 "for(const e of edges){const a=P[e[0]],b=P[e[1]];if(!a||!b)continue;"
-"const n=nodes[e[0]];ctx.strokeStyle=`rgb(${Math.max(40,n[3])},${Math.max(120,n[4])},${Math.max(140,n[5])})`;"
+"const n=nodes[e[0]];ctx.strokeStyle=showTex?'rgba(0,245,212,0.35)':`rgb(${Math.max(40,n[3])},${Math.max(120,n[4])},${Math.max(140,n[5])})`;"
 "ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}"
-"for(let i=0;i<P.length;i++){const p=P[i];if(!p)continue;const n=nodes[i];"
+"if(!showTex){for(let i=0;i<P.length;i++){const p=P[i];if(!p)continue;const n=nodes[i];"
 "ctx.fillStyle=`rgb(${Math.max(80,n[3])},${Math.max(180,n[4])},${Math.max(160,n[5])})`;"
-"ctx.beginPath();ctx.arc(p[0],p[1],Math.max(2,5/p[2])*devicePixelRatio,0,6.28);ctx.fill();}"
-"requestAnimationFrame(draw);}poll();setInterval(poll,450);draw();"
+"ctx.beginPath();ctx.arc(p[0],p[1],Math.max(2,5/p[2])*devicePixelRatio,0,6.28);ctx.fill();}}"
+"requestAnimationFrame(draw);}poll();setInterval(poll,700);draw();"
 "</script></body></html>";
 
 /* Embedded offline-ready MaixVision Web IDE */
@@ -677,6 +693,22 @@ static esp_err_t h_vec3d_reset(httpd_req_t *req)
     return httpd_resp_sendstr(req, "RESET");
 }
 
+static esp_err_t h_vec3d_tex(httpd_req_t *req)
+{
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return httpd_resp_send_500(req);
+    size_t len = 0;
+    if (!maix_vec3d_export_texture_jpeg(buf, 96 * 1024, &len) || len == 0) {
+        free(buf);
+        return httpd_resp_send_404(req);
+    }
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t err = httpd_resp_send(req, (const char *)buf, (ssize_t)len);
+    free(buf);
+    return err;
+}
+
 /* Dedicated Port 81 MJPEG Streamer */
 static esp_err_t h_mjpeg_stream(httpd_req_t *req)
 {
@@ -745,10 +777,11 @@ esp_err_t maix_web_start(void)
         {"/api/ble/disconnect", HTTP_POST, h_ble_disconnect, NULL},
         {"/api/ble/volume",     HTTP_POST, h_ble_volume,     NULL},
         {"/3d",                 HTTP_GET,  h_vec3d_page,     NULL},
-        {"/api/vec3d/model",    HTTP_GET,  h_vec3d_model,    NULL},
-        {"/api/vec3d/gltf",     HTTP_GET,  h_vec3d_gltf,     NULL},
-        {"/api/vec3d/save",     HTTP_POST, h_vec3d_save,     NULL},
-        {"/api/vec3d/reset",    HTTP_POST, h_vec3d_reset,    NULL},
+        {"/api/vec3d/model",       HTTP_GET,  h_vec3d_model,    NULL},
+        {"/api/vec3d/gltf",        HTTP_GET,  h_vec3d_gltf,     NULL},
+        {"/api/vec3d/texture.jpg", HTTP_GET,  h_vec3d_tex,      NULL},
+        {"/api/vec3d/save",        HTTP_POST, h_vec3d_save,     NULL},
+        {"/api/vec3d/reset",       HTTP_POST, h_vec3d_reset,    NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(s_srv_ide, &uris[i]);

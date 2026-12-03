@@ -44,9 +44,15 @@ typedef struct {
     uint8_t *pyr_prev;  /* W1*H1 */
     int16_t *lap_buf;   /* W0*H0 2nd derivative */
     uint8_t *edge_map;  /* W0*H0 1 = 2nd-deriv zero-crossing line */
-    /* PSRAM scratch buffers for up to 1024 nodes (keeps task stacks tiny) */
+    uint8_t *xor_a;     /* W0*H0 double-XOR scratch pass 1 */
+    uint8_t *xor_b;     /* W0*H0 double-XOR scratch pass 2 (combined Y/Cr/Cb) */
+    uint8_t *xor_y;     /* W0*H0 double-XOR Y plane for feature detection */
+    uint8_t *xor_cr;    /* W0*H0 double-XOR Cr plane */
+    uint8_t *xor_cb;    /* W0*H0 double-XOR Cb plane */
+    /* PSRAM scratch buffers for up to 1024 nodes + 1024 textured triangles */
     maix_vec3d_node_t *nodes;
     maix_vec3d_edge_t *edges;
+    maix_vec3d_tri_t  *tris;
     vec3d_cand_t *cands;    /* up to 2048 candidates */
     float *speeds;          /* MAX_NODES */
     int *proj_sx;           /* MAX_NODES */
@@ -55,6 +61,11 @@ typedef struct {
     uint8_t *proj_vis;      /* MAX_NODES */
     int16_t *hash_head;     /* HASH_COLS*HASH_ROWS */
     int16_t *hash_next;     /* MAX_NODES */
+    /* Cut-out triangle texture atlas (320x240) + 8-neighbor Gaussian filter + Z-buffer */
+    uint16_t *tex_raw;      /* 320*240 raw cutout inside triangles */
+    uint16_t *tex_rgb565;   /* 320*240 8-neighbor Gaussian-filtered triangle texture */
+    uint8_t  *tex_mask;     /* 320*240 1 = inside a triangle cutout */
+    uint16_t *zbuf;         /* 320*240 depth buffer for textured 3D rendering */
 } vec3d_work_t;
 
 static vec3d_work_t s_wk = {0};
@@ -64,6 +75,9 @@ static bool s_have_prev = false;
 
 static int s_node_cnt = 0;
 static int s_edge_cnt = 0;
+static int s_tri_cnt = 0;
+static bool s_tex_dirty = true;
+static uint32_t s_scan_frame_cnt = 0;
 static uint16_t s_next_id = 1;
 static const int k_node_steps[] = {16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024};
 static const int k_node_step_count = (int)(sizeof(k_node_steps) / sizeof(k_node_steps[0]));
@@ -245,24 +259,63 @@ static void extract_planes_and_pyramid(const uint16_t *fb320)
     }
 }
 
-static void compute_2nd_deriv_edges(void)
+/* Double neighbor-XOR pre-filter: XOR every pixel with its 4 neighbors across
+ * the whole image (Pass 1), and then apply neighbor-XOR a second time (Pass 2). */
+static void neighbor_xor_pass(const uint8_t *src, uint8_t *dst)
 {
-    memset(s_wk.lap_buf, 0, W0 * H0 * sizeof(int16_t));
-    memset(s_wk.edge_map, 0, W0 * H0);
-
-    /* Multi-channel discrete 2nd derivative (Laplacian) across Y, Cr, Cb.
-     * Takes the signed channel with largest absolute curvature so both light
-     * and pure color transitions generate crisp 2nd-derivative lines. */
+    memset(dst, 0, W0 * H0);
     for (int y = 1; y < H0 - 1; y++) {
         int row = y * W0;
         for (int x = 1; x < W0 - 1; x++) {
             int i = row + x;
-            int ly  = (int)s_wk.y_curr[i - 1]  + (int)s_wk.y_curr[i + 1]
-                    + (int)s_wk.y_curr[i - W0] + (int)s_wk.y_curr[i + W0] - 4 * (int)s_wk.y_curr[i];
-            int lcr = ((int)s_wk.cr_curr[i - 1]  + (int)s_wk.cr_curr[i + 1]
-                     + (int)s_wk.cr_curr[i - W0] + (int)s_wk.cr_curr[i + W0] - 4 * (int)s_wk.cr_curr[i]) * 2;
-            int lcb = ((int)s_wk.cb_curr[i - 1]  + (int)s_wk.cb_curr[i + 1]
-                     + (int)s_wk.cb_curr[i - W0] + (int)s_wk.cb_curr[i + W0] - 4 * (int)s_wk.cb_curr[i]) * 2;
+            uint8_t c = src[i];
+            int acc = (c ^ src[i - 1]) + (c ^ src[i + 1]) +
+                      (c ^ src[i - W0]) + (c ^ src[i + W0]);
+            dst[i] = (uint8_t)(acc >> 2);
+        }
+    }
+}
+
+static void apply_double_neighbor_xor_planes(void)
+{
+    /* Pass 1 -> Pass 2 on Y, Cr, Cb before feature detection */
+    neighbor_xor_pass(s_wk.y_curr,  s_wk.xor_a);
+    neighbor_xor_pass(s_wk.xor_a,   s_wk.xor_y);
+
+    neighbor_xor_pass(s_wk.cr_curr, s_wk.xor_a);
+    neighbor_xor_pass(s_wk.xor_a,   s_wk.xor_cr);
+
+    neighbor_xor_pass(s_wk.cb_curr, s_wk.xor_a);
+    neighbor_xor_pass(s_wk.xor_a,   s_wk.xor_cb);
+
+    /* Combined max-channel double-XOR map for corner/crossing scoring */
+    for (int i = 0; i < W0 * H0; i++) {
+        uint8_t m = s_wk.xor_y[i];
+        if (s_wk.xor_cr[i] > m) m = s_wk.xor_cr[i];
+        if (s_wk.xor_cb[i] > m) m = s_wk.xor_cb[i];
+        s_wk.xor_b[i] = m;
+    }
+}
+
+static void compute_2nd_deriv_edges(void)
+{
+    /* Step 1: Double neighbor-XOR across the whole image before feature detection */
+    apply_double_neighbor_xor_planes();
+
+    memset(s_wk.lap_buf, 0, W0 * H0 * sizeof(int16_t));
+    memset(s_wk.edge_map, 0, W0 * H0);
+
+    /* Multi-channel discrete 2nd derivative (Laplacian) on the double-XOR planes */
+    for (int y = 1; y < H0 - 1; y++) {
+        int row = y * W0;
+        for (int x = 1; x < W0 - 1; x++) {
+            int i = row + x;
+            int ly  = (int)s_wk.xor_y[i - 1]  + (int)s_wk.xor_y[i + 1]
+                    + (int)s_wk.xor_y[i - W0] + (int)s_wk.xor_y[i + W0] - 4 * (int)s_wk.xor_y[i];
+            int lcr = ((int)s_wk.xor_cr[i - 1]  + (int)s_wk.xor_cr[i + 1]
+                     + (int)s_wk.xor_cr[i - W0] + (int)s_wk.xor_cr[i + W0] - 4 * (int)s_wk.xor_cr[i]) * 2;
+            int lcb = ((int)s_wk.xor_cb[i - 1]  + (int)s_wk.xor_cb[i + 1]
+                     + (int)s_wk.xor_cb[i - W0] + (int)s_wk.xor_cb[i + W0] - 4 * (int)s_wk.xor_cb[i]) * 2;
 
             int best = ly;
             if (abs(lcr) > abs(best)) best = lcr;
@@ -271,8 +324,8 @@ static void compute_2nd_deriv_edges(void)
         }
     }
 
-    /* Marr-Hildreth zero-crossing detector: line sits where 2nd derivative flips sign with strong slope */
-    const int zc_thresh = 28;
+    /* Marr-Hildreth zero-crossing detector on double-XOR 2nd derivative */
+    const int zc_thresh = 24;
     for (int y = 2; y < H0 - 2; y++) {
         int row = y * W0;
         for (int x = 2; x < W0 - 2; x++) {
@@ -293,8 +346,8 @@ static void compute_2nd_deriv_edges(void)
 
 static float node_crossing_score(int x, int y)
 {
-    /* Compute 2x2 structure tensor over 5x5 window centered on a 2nd-deriv edge pixel.
-     * High min-eigenvalue / Harris determinant identifies where 2nd-deriv lines cross! */
+    /* Compute 2x2 structure tensor over 5x5 window on double-XOR edge response.
+     * High Harris determinant identifies where double-XOR 2nd-deriv lines cross! */
     int32_t sxx = 0, syy = 0, sxy = 0;
     int edge_nb = 0;
     for (int dy = -2; dy <= 2; dy++) {
@@ -302,8 +355,8 @@ static float node_crossing_score(int x, int y)
         for (int dx = -2; dx <= 2; dx++) {
             int idx = r + (x + dx);
             if (s_wk.edge_map[idx]) edge_nb++;
-            int gx = (int)s_wk.y_curr[idx + 1] - (int)s_wk.y_curr[idx - 1];
-            int gy = (int)s_wk.y_curr[idx + W0] - (int)s_wk.y_curr[idx - W0];
+            int gx = (int)s_wk.xor_b[idx + 1] - (int)s_wk.xor_b[idx - 1];
+            int gy = (int)s_wk.xor_b[idx + W0] - (int)s_wk.xor_b[idx - W0];
             sxx += gx * gx;
             syy += gy * gy;
             sxy += gx * gy;
@@ -432,6 +485,8 @@ static void seed_top_n_crossing_nodes(const uint16_t *fb320)
         nd->id = s_next_id++;
         nd->u = nu;
         nd->v = nv;
+        nd->tu = nu;
+        nd->tv = nv;
         nd->z = 1.25f;
         nd->x = (nu - 160.0f) / 145.0f * nd->z;
         nd->y = -(nv - 120.0f) / 145.0f * nd->z;
@@ -539,6 +594,188 @@ static void build_vector_edges(void)
             }
         }
     }
+}
+
+/* --- Stage 3b: Extract Triangles from Vector Graph + Cut-Out & 8-Neighbor Gaussian Texture Bake --- */
+
+static void build_vector_triangles(void)
+{
+    s_tri_cnt = 0;
+    if (s_node_cnt < 3 || s_edge_cnt < 2 || !s_wk.nodes || !s_wk.edges || !s_wk.tris) return;
+
+    /* Compact per-node adjacency list (up to 6 neighbors/node) from s_wk.edges */
+    static uint16_t adj[MAIX_VEC3D_MAX_NODES][6];
+    static uint8_t  adj_n[MAIX_VEC3D_MAX_NODES];
+    memset(adj_n, 0, (size_t)s_node_cnt);
+
+    for (int e = 0; e < s_edge_cnt; e++) {
+        uint16_t a = s_wk.edges[e].a;
+        uint16_t b = s_wk.edges[e].b;
+        if (a < s_node_cnt && b < s_node_cnt) {
+            if (adj_n[a] < 6) adj[a][adj_n[a]++] = b;
+            if (adj_n[b] < 6) adj[b][adj_n[b]++] = a;
+        }
+    }
+
+    /* Pass 1: Exact closed triangles (a < b < c) where all 3 edges exist */
+    for (int a = 0; a < s_node_cnt && s_tri_cnt < MAIX_VEC3D_MAX_TRIS; a++) {
+        for (int ib = 0; ib < adj_n[a] && s_tri_cnt < MAIX_VEC3D_MAX_TRIS; ib++) {
+            int b = adj[a][ib];
+            if (b <= a) continue;
+            for (int ic = 0; ic < adj_n[a] && s_tri_cnt < MAIX_VEC3D_MAX_TRIS; ic++) {
+                int c = adj[a][ic];
+                if (c <= b) continue;
+                /* Check if edge (b, c) exists */
+                bool has_bc = false;
+                for (int k = 0; k < adj_n[b]; k++) {
+                    if (adj[b][k] == c) { has_bc = true; break; }
+                }
+                if (!has_bc) continue;
+
+                float area2 = fabsf((s_wk.nodes[b].u - s_wk.nodes[a].u) * (s_wk.nodes[c].v - s_wk.nodes[a].v) -
+                                    (s_wk.nodes[c].u - s_wk.nodes[a].u) * (s_wk.nodes[b].v - s_wk.nodes[a].v));
+                if (area2 >= 24.0f) {
+                    s_wk.tris[s_tri_cnt++] = (maix_vec3d_tri_t){(uint16_t)a, (uint16_t)b, (uint16_t)c};
+                }
+            }
+        }
+    }
+
+    /* Pass 2: Complete wedges (a-b and a-c with short b-c) if closed triangle count is low */
+    const float max_close2 = 75.0f * 75.0f;
+    for (int a = 0; a < s_node_cnt && s_tri_cnt < MAIX_VEC3D_MAX_TRIS; a++) {
+        if (adj_n[a] < 2) continue;
+        for (int ib = 0; ib < adj_n[a] - 1 && s_tri_cnt < MAIX_VEC3D_MAX_TRIS; ib++) {
+            int b = adj[a][ib];
+            int c = adj[a][ib + 1];
+            if (b == c) continue;
+            int t0 = a, t1 = b, t2 = c;
+            if (t0 > t1) { int t = t0; t0 = t1; t1 = t; }
+            if (t1 > t2) { int t = t1; t1 = t2; t2 = t; }
+            if (t0 > t1) { int t = t0; t0 = t1; t1 = t; }
+
+            float ddx = s_wk.nodes[b].u - s_wk.nodes[c].u;
+            float ddy = s_wk.nodes[b].v - s_wk.nodes[c].v;
+            if (ddx * ddx + ddy * ddy > max_close2) continue;
+
+            float area2 = fabsf((s_wk.nodes[t1].u - s_wk.nodes[t0].u) * (s_wk.nodes[t2].v - s_wk.nodes[t0].v) -
+                                (s_wk.nodes[t2].u - s_wk.nodes[t0].u) * (s_wk.nodes[t1].v - s_wk.nodes[t0].v));
+            if (area2 < 32.0f) continue;
+
+            bool dup = false;
+            for (int t = 0; t < s_tri_cnt; t++) {
+                if (s_wk.tris[t].a == t0 && s_wk.tris[t].b == t1 && s_wk.tris[t].c == t2) { dup = true; break; }
+            }
+            if (!dup) {
+                s_wk.tris[s_tri_cnt++] = (maix_vec3d_tri_t){(uint16_t)t0, (uint16_t)t1, (uint16_t)t2};
+            }
+        }
+    }
+    s_st.tri_count = s_tri_cnt;
+}
+
+static inline float edge_fn(float ax, float ay, float bx, float by, float px, float py)
+{
+    return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+}
+
+/* Cut out the live camera picture strictly inside each triangle, then apply a
+ * mask-aware 3x3 Gaussian filter over every pixel and its 8 neighbors ([1 2 1; 2 4 2; 1 2 1])
+ * and store the result as the 3D mesh texture atlas (s_wk.tex_rgb565). */
+static void bake_triangle_textures(const uint16_t *fb320)
+{
+    if (!fb320 || s_tri_cnt <= 0 || !s_wk.tex_raw || !s_wk.tex_rgb565 || !s_wk.tex_mask) return;
+
+    memset(s_wk.tex_mask,   0, MAIX_CAM_W * MAIX_CAM_H);
+    memset(s_wk.tex_raw,    0, MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t));
+    memset(s_wk.tex_rgb565, 0, MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t));
+
+    /* Snapshot exact baked UV coordinates on all nodes */
+    for (int i = 0; i < s_node_cnt; i++) {
+        s_wk.nodes[i].tu = clamp_f(s_wk.nodes[i].u, 0.0f, (float)(MAIX_CAM_W - 1));
+        s_wk.nodes[i].tv = clamp_f(s_wk.nodes[i].v, 0.0f, (float)(MAIX_CAM_H - 1));
+    }
+
+    /* Step A: Cut out camera pixels strictly inside every triangle */
+    int min_gx = MAIX_CAM_W, min_gy = MAIX_CAM_H, max_gx = 0, max_gy = 0;
+    for (int t = 0; t < s_tri_cnt; t++) {
+        const maix_vec3d_node_t *na = &s_wk.nodes[s_wk.tris[t].a];
+        const maix_vec3d_node_t *nb = &s_wk.nodes[s_wk.tris[t].b];
+        const maix_vec3d_node_t *nc = &s_wk.nodes[s_wk.tris[t].c];
+        float ax = na->tu, ay = na->tv;
+        float bx = nb->tu, by = nb->tv;
+        float cx = nc->tu, cy = nc->tv;
+        float area = edge_fn(ax, ay, bx, by, cx, cy);
+        if (fabsf(area) < 4.0f) continue;
+        if (area < 0.0f) {
+            float tx = bx, ty = by; bx = cx; by = cy; cx = tx; cy = ty;
+        }
+
+        int x0 = clamp_i((int)floorf(fminf(ax, fminf(bx, cx))), 0, MAIX_CAM_W - 1);
+        int x1 = clamp_i((int)ceilf (fmaxf(ax, fmaxf(bx, cx))), 0, MAIX_CAM_W - 1);
+        int y0 = clamp_i((int)floorf(fminf(ay, fminf(by, cy))), 0, MAIX_CAM_H - 1);
+        int y1 = clamp_i((int)ceilf (fmaxf(ay, fmaxf(by, cy))), 0, MAIX_CAM_H - 1);
+        if (x0 < min_gx) min_gx = x0;
+        if (y0 < min_gy) min_gy = y0;
+        if (x1 > max_gx) max_gx = x1;
+        if (y1 > max_gy) max_gy = y1;
+
+        for (int y = y0; y <= y1; y++) {
+            float py = (float)y + 0.5f;
+            int row = y * MAIX_CAM_W;
+            for (int x = x0; x <= x1; x++) {
+                float px = (float)x + 0.5f;
+                if (edge_fn(ax, ay, bx, by, px, py) >= 0.0f &&
+                    edge_fn(bx, by, cx, cy, px, py) >= 0.0f &&
+                    edge_fn(cx, cy, ax, ay, px, py) >= 0.0f) {
+                    int idx = row + x;
+                    s_wk.tex_raw[idx] = fb320[idx];
+                    s_wk.tex_mask[idx] = 1;
+                }
+            }
+        }
+    }
+
+    if (min_gx > max_gx || min_gy > max_gy) return;
+
+    /* Step B: 3x3 Gaussian filter over each cut-out pixel and its 8 neighbors
+     * Kernel weights: corners=1, edges=2, center=4 (normalized by active mask weight
+     * so triangle borders never bleed black outside pixels into the texture!) */
+    static const int8_t kw[9] = {1, 2, 1, 2, 4, 2, 1, 2, 1};
+    static const int8_t dx8[9] = {-1, 0, 1, -1, 0, 1, -1, 0, 1};
+    static const int8_t dy8[9] = {-1,-1,-1,  0, 0, 0,  1, 1, 1};
+
+    for (int y = min_gy; y <= max_gy; y++) {
+        int row = y * MAIX_CAM_W;
+        for (int x = min_gx; x <= max_gx; x++) {
+            int idx = row + x;
+            if (!s_wk.tex_mask[idx]) continue;
+
+            int sr = 0, sg = 0, sb = 0, sw = 0;
+            for (int k = 0; k < 9; k++) {
+                int nx = x + dx8[k];
+                int ny = y + dy8[k];
+                if (nx < 0 || nx >= MAIX_CAM_W || ny < 0 || ny >= MAIX_CAM_H) continue;
+                int ni = ny * MAIX_CAM_W + nx;
+                if (!s_wk.tex_mask[ni]) continue;
+                int w = kw[k];
+                uint16_t p = s_wk.tex_raw[ni];
+                sr += ((p >> 11) & 0x1F) * w;
+                sg += ((p >> 5)  & 0x3F) * w;
+                sb += (p         & 0x1F) * w;
+                sw += w;
+            }
+            if (sw > 0) {
+                int r = (sr + (sw >> 1)) / sw;
+                int g = (sg + (sw >> 1)) / sw;
+                int b = (sb + (sw >> 1)) / sw;
+                s_wk.tex_rgb565[idx] = (uint16_t)((r << 11) | (g << 5) | b);
+            }
+        }
+    }
+
+    s_st.has_texture = true;
+    s_tex_dirty = false;
 }
 
 /* --- Stage 4: 2-Level Pyramidal Lucas-Kanade (KLT) Optical Flow + Forward-Backward Check --- */
@@ -749,6 +986,7 @@ static void track_nodes_and_update_3d(const uint16_t *fb320)
         seed_top_n_crossing_nodes(fb320);
     }
     build_vector_edges();
+    build_vector_triangles();
 }
 
 /* --- Stage 6: On-Device 240x240 2D Overlay & 3D Wireframe Renderer --- */
@@ -894,13 +1132,73 @@ static void render_3d_model_view(uint16_t *fb)
                                       &s_wk.proj_sx[i], &s_wk.proj_sy[i], &s_wk.proj_rz[i]) ? 1 : 0;
     }
 
-    /* Draw 3D wireframe vectors */
+    /* Rasterize Z-buffered textured 3D triangles from the 8-neighbor Gaussian cutout atlas */
+    if (s_st.has_texture && s_tri_cnt > 0 && s_wk.tex_rgb565 && s_wk.zbuf) {
+        memset(s_wk.zbuf, 0xFF, MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t));
+        for (int t = 0; t < s_tri_cnt; t++) {
+            int ia = s_wk.tris[t].a, ib = s_wk.tris[t].b, ic = s_wk.tris[t].c;
+            if (!s_wk.proj_vis[ia] || !s_wk.proj_vis[ib] || !s_wk.proj_vis[ic]) continue;
+
+            float x0 = (float)s_wk.proj_sx[ia], y0 = (float)s_wk.proj_sy[ia], z0 = s_wk.proj_rz[ia];
+            float x1 = (float)s_wk.proj_sx[ib], y1 = (float)s_wk.proj_sy[ib], z1 = s_wk.proj_rz[ib];
+            float x2 = (float)s_wk.proj_sx[ic], y2 = (float)s_wk.proj_sy[ic], z2 = s_wk.proj_rz[ic];
+            float u0 = s_wk.nodes[ia].tu, v0 = s_wk.nodes[ia].tv;
+            float u1 = s_wk.nodes[ib].tu, v1 = s_wk.nodes[ib].tv;
+            float u2 = s_wk.nodes[ic].tu, v2 = s_wk.nodes[ic].tv;
+
+            float area = edge_fn(x0, y0, x1, y1, x2, y2);
+            if (fabsf(area) < 1.0f) continue;
+            if (area < 0.0f) {
+                float tf;
+                tf = x1; x1 = x2; x2 = tf; tf = y1; y1 = y2; y2 = tf; tf = z1; z1 = z2; z2 = tf;
+                tf = u1; u1 = u2; u2 = tf; tf = v1; v1 = v2; v2 = tf;
+                area = -area;
+            }
+            float inv_area = 1.0f / area;
+
+            /* Restrict rasterization to visible 240x240 LCD window (x: 40..279) */
+            int minx = clamp_i((int)floorf(fminf(x0, fminf(x1, x2))), 40, 279);
+            int maxx = clamp_i((int)ceilf (fmaxf(x0, fmaxf(x1, x2))), 40, 279);
+            int miny = clamp_i((int)floorf(fminf(y0, fminf(y1, y2))), 0, MAIX_CAM_H - 1);
+            int maxy = clamp_i((int)ceilf (fmaxf(y0, fmaxf(y1, y2))), 0, MAIX_CAM_H - 1);
+
+            for (int py = miny; py <= maxy; py++) {
+                float fy = (float)py + 0.5f;
+                int row = py * MAIX_CAM_W;
+                for (int px = minx; px <= maxx; px++) {
+                    float fx = (float)px + 0.5f;
+                    float w0 = edge_fn(x1, y1, x2, y2, fx, fy);
+                    if (w0 < 0.0f) continue;
+                    float w1 = edge_fn(x2, y2, x0, y0, fx, fy);
+                    if (w1 < 0.0f) continue;
+                    float w2 = edge_fn(x0, y0, x1, y1, fx, fy);
+                    if (w2 < 0.0f) continue;
+
+                    w0 *= inv_area; w1 *= inv_area; w2 *= inv_area;
+                    float pz = w0 * z0 + w1 * z1 + w2 * z2;
+                    uint16_t zq = (uint16_t)clamp_i((int)(pz * 4096.0f), 0, 65534);
+                    int idx = row + px;
+                    if (zq >= s_wk.zbuf[idx]) continue;
+
+                    int tx = clamp_i((int)(w0 * u0 + w1 * u1 + w2 * u2), 0, MAIX_CAM_W - 1);
+                    int ty = clamp_i((int)(w0 * v0 + w1 * v1 + w2 * v2), 0, MAIX_CAM_H - 1);
+                    int ti = ty * MAIX_CAM_W + tx;
+                    if (s_wk.tex_mask[ti]) {
+                        s_wk.zbuf[idx] = zq;
+                        fb[idx] = s_wk.tex_rgb565[ti];
+                    }
+                }
+            }
+        }
+    }
+
+    /* Draw 3D wireframe vectors (subtle overlay when textured, full depth-colored when untextured) */
     for (int e = 0; e < s_edge_cnt; e++) {
         int a = s_wk.edges[e].a;
         int b = s_wk.edges[e].b;
         if (!s_wk.proj_vis[a] || !s_wk.proj_vis[b]) continue;
         float zm = 0.5f * (s_wk.nodes[a].z + s_wk.nodes[b].z);
-        uint16_t col = depth_to_color565(zm, 1.0f);
+        uint16_t col = s_st.has_texture ? MAIX_RGB565(0, 170, 165) : depth_to_color565(zm, 1.0f);
         maix_draw_line(fb, MAIX_CAM_W, MAIX_CAM_H, s_wk.proj_sx[a], s_wk.proj_sy[a], s_wk.proj_sx[b], s_wk.proj_sy[b], col, 1);
     }
 
@@ -908,15 +1206,16 @@ static void render_3d_model_view(uint16_t *fb)
     for (int i = 0; i < s_node_cnt; i++) {
         if (!s_wk.proj_vis[i]) continue;
         uint16_t col = depth_to_color565(s_wk.nodes[i].z, 1.0f);
-        int rad = (s_node_cnt > 256) ? 1 : (s_wk.proj_rz[i] < 2.2f ? 3 : 2);
+        int rad = (s_node_cnt > 256 || s_st.has_texture) ? 1 : (s_wk.proj_rz[i] < 2.2f ? 3 : 2);
         maix_draw_circle(fb, MAIX_CAM_W, MAIX_CAM_H, s_wk.proj_sx[i], s_wk.proj_sy[i], rad, col, -1);
     }
 
     /* Top mini header inside 240x240 visible area (x: 40..280) */
     char hdr[48];
-    snprintf(hdr, sizeof(hdr), "3D VIEW %s Y:%.0f P:%.0f",
-             s_st.has_hw_imu ? "IMU" : (s_st.visual_gyro ? "VGYRO" : "MAN"),
-             s_st.yaw, s_st.pitch);
+    snprintf(hdr, sizeof(hdr), "3D %s %s T:%d",
+             s_st.has_texture ? "TEX" : "VEC",
+             s_st.has_hw_imu ? "IMU" : (s_st.visual_gyro ? "VG" : "MAN"),
+             s_tri_cnt);
     maix_draw_string(fb, MAIX_CAM_W, MAIX_CAM_H, 46, 6, hdr, MAIX_COL_CYAN, 1);
 }
 
@@ -934,8 +1233,14 @@ esp_err_t maix_vec3d_init(void)
     s_wk.pyr_prev = (uint8_t *)heap_caps_calloc(W1 * H1, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.lap_buf   = (int16_t *)heap_caps_calloc(W0 * H0, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.edge_map  = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.xor_a     = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.xor_b     = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.xor_y     = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.xor_cr    = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.xor_cb    = (uint8_t *)heap_caps_calloc(W0 * H0, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.nodes     = (maix_vec3d_node_t *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(maix_vec3d_node_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.edges     = (maix_vec3d_edge_t *)heap_caps_calloc(MAIX_VEC3D_MAX_EDGES, sizeof(maix_vec3d_edge_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.tris      = (maix_vec3d_tri_t  *)heap_caps_calloc(MAIX_VEC3D_MAX_TRIS,  sizeof(maix_vec3d_tri_t),  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.cands     = (vec3d_cand_t *)heap_caps_calloc(2048, sizeof(vec3d_cand_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.speeds    = (float *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.proj_sx   = (int *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(int), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -944,12 +1249,18 @@ esp_err_t maix_vec3d_init(void)
     s_wk.proj_vis  = (uint8_t *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.hash_head = (int16_t *)heap_caps_calloc(HASH_COLS * HASH_ROWS, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.hash_next = (int16_t *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.tex_raw   = (uint16_t *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.tex_rgb565= (uint16_t *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.tex_mask  = (uint8_t  *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, 1,                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_wk.zbuf      = (uint16_t *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     if (!s_wk.y_curr || !s_wk.y_prev || !s_wk.cr_curr || !s_wk.cb_curr ||
         !s_wk.pyr_curr || !s_wk.pyr_prev || !s_wk.lap_buf || !s_wk.edge_map ||
-        !s_wk.nodes || !s_wk.edges || !s_wk.cands || !s_wk.speeds ||
+        !s_wk.xor_a || !s_wk.xor_b || !s_wk.xor_y || !s_wk.xor_cr || !s_wk.xor_cb ||
+        !s_wk.nodes || !s_wk.edges || !s_wk.tris || !s_wk.cands || !s_wk.speeds ||
         !s_wk.proj_sx || !s_wk.proj_sy || !s_wk.proj_rz || !s_wk.proj_vis ||
-        !s_wk.hash_head || !s_wk.hash_next) {
+        !s_wk.hash_head || !s_wk.hash_next || !s_wk.tex_raw || !s_wk.tex_rgb565 ||
+        !s_wk.tex_mask || !s_wk.zbuf) {
         ESP_LOGE(TAG, "Failed to allocate Vec3D PSRAM buffers");
         return ESP_ERR_NO_MEM;
     }
@@ -966,10 +1277,14 @@ void maix_vec3d_reset(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_node_cnt = 0;
     s_edge_cnt = 0;
+    s_tri_cnt = 0;
     s_have_prev = false;
+    s_tex_dirty = true;
     s_st.node_count = 0;
     s_st.edge_count = 0;
+    s_st.tri_count = 0;
     s_st.tracked_count = 0;
+    s_st.has_texture = false;
     s_st.depth_ready_pct = 0.0f;
     xSemaphoreGive(s_lock);
 }
@@ -992,14 +1307,27 @@ void maix_vec3d_process_and_render(uint16_t *fb_320x240)
         if (!s_have_prev || s_node_cnt == 0) {
             seed_top_n_crossing_nodes(fb_320x240);
             build_vector_edges();
+            build_vector_triangles();
+            s_tex_dirty = true;
         } else {
             track_nodes_and_update_3d(fb_320x240);
+        }
+        /* Periodically cut out triangle pictures and run 8-neighbor Gaussian texture bake
+         * (every 6th scan frame or whenever freshly seeded, BEFORE drawing overlays onto fb!) */
+        s_scan_frame_cnt++;
+        if (s_tri_cnt > 0 && (s_tex_dirty || (s_scan_frame_cnt % 6) == 0)) {
+            bake_triangle_textures(fb_320x240);
         }
         s_have_prev = true;
         s_st.node_count = s_node_cnt;
         s_st.edge_count = s_edge_cnt;
+        s_st.tri_count  = s_tri_cnt;
         render_scan_overlay(fb_320x240);
     } else {
+        /* If user switched to 3D VIEW before first texture bake, bake once immediately */
+        if (s_tri_cnt > 0 && !s_st.has_texture) {
+            bake_triangle_textures(fb_320x240);
+        }
         /* 3D VIEW mode: update perspective from HW I2C IMU or Visual Optical-Flow Gyro */
         float dy = 0, dp = 0, dr = 0;
         if (s_st.has_hw_imu && poll_hw_imu_delta(&dy, &dp, &dr)) {
@@ -1120,33 +1448,54 @@ static char *base64_encode(const uint8_t *in, size_t len)
     return out;
 }
 
+bool maix_vec3d_export_texture_jpeg(uint8_t *dst, size_t dst_cap, size_t *out_len)
+{
+    if (!dst || !out_len || !s_wk.tex_rgb565 || !s_st.has_texture) return false;
+    uint16_t *snap = (uint16_t *)heap_caps_malloc(MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!snap) return false;
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        memcpy(snap, s_wk.tex_rgb565, MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t));
+        xSemaphoreGive(s_lock);
+    }
+    bool ok = maix_cam_encode_jpeg_buf(snap, MAIX_CAM_W, MAIX_CAM_H, 82, dst, dst_cap, out_len);
+    free(snap);
+    return ok;
+}
+
 char *maix_vec3d_export_threejs_json(void)
 {
     maix_vec3d_node_t *nodes = (maix_vec3d_node_t *)heap_caps_malloc(MAIX_VEC3D_MAX_NODES * sizeof(maix_vec3d_node_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     maix_vec3d_edge_t *edges = (maix_vec3d_edge_t *)heap_caps_malloc(MAIX_VEC3D_MAX_EDGES * sizeof(maix_vec3d_edge_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!nodes || !edges) {
-        free(nodes);
-        free(edges);
+    maix_vec3d_tri_t  *tris  = (maix_vec3d_tri_t  *)heap_caps_malloc(MAIX_VEC3D_MAX_TRIS  * sizeof(maix_vec3d_tri_t),  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nodes || !edges || !tris) {
+        free(nodes); free(edges); free(tris);
         return NULL;
     }
-    int nc = 0, ec = 0;
+    int nc = 0, ec = 0, tc = 0;
+    bool has_tex = false;
 
-    if (s_lock && s_wk.nodes && s_wk.edges) {
+    if (s_lock && s_wk.nodes && s_wk.edges && s_wk.tris) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         nc = s_node_cnt;
         ec = s_edge_cnt;
+        tc = s_tri_cnt;
+        has_tex = s_st.has_texture;
         if (nc > 0) memcpy(nodes, s_wk.nodes, (size_t)nc * sizeof(nodes[0]));
         if (ec > 0) memcpy(edges, s_wk.edges, (size_t)ec * sizeof(edges[0]));
+        if (tc > 0) memcpy(tris,  s_wk.tris,  (size_t)tc * sizeof(tris[0]));
         xSemaphoreGive(s_lock);
     }
 
-    /* Standard Three.js BufferGeometry JSON (loads via THREE.BufferGeometryLoader
-     * into THREE.LineSegments) + raw nodes/edges arrays for inspection */
+    /* Standard Three.js BufferGeometry JSON with textured triangles (position + uv + color)
+     * plus compact nodes/edges/triangles graph arrays for the /3d viewer */
     cJSON *root = cJSON_CreateObject();
     cJSON *meta = cJSON_AddObjectToObject(root, "metadata");
     cJSON_AddNumberToObject(meta, "version", 4.6);
     cJSON_AddStringToObject(meta, "type", "BufferGeometry");
-    cJSON_AddStringToObject(meta, "generator", "ESP32-P4-EYE MaixOS Vec3D SfM");
+    cJSON_AddStringToObject(meta, "generator", "ESP32-P4-EYE MaixOS Vec3D Textured SfM");
+    cJSON_AddBoolToObject(root, "hasTexture", has_tex);
+    cJSON_AddStringToObject(root, "textureUrl", "/api/vec3d/texture.jpg");
 
     cJSON *data = cJSON_AddObjectToObject(root, "data");
     cJSON *attrs = cJSON_AddObjectToObject(data, "attributes");
@@ -1156,31 +1505,44 @@ char *maix_vec3d_export_threejs_json(void)
     cJSON_AddStringToObject(pos, "type", "Float32Array");
     cJSON *pos_arr = cJSON_AddArrayToObject(pos, "array");
 
+    cJSON *uv = cJSON_AddObjectToObject(attrs, "uv");
+    cJSON_AddNumberToObject(uv, "itemSize", 2);
+    cJSON_AddStringToObject(uv, "type", "Float32Array");
+    cJSON *uv_arr = cJSON_AddArrayToObject(uv, "array");
+
     cJSON *col = cJSON_AddObjectToObject(attrs, "color");
     cJSON_AddNumberToObject(col, "itemSize", 3);
     cJSON_AddStringToObject(col, "type", "Float32Array");
     cJSON *col_arr = cJSON_AddArrayToObject(col, "array");
 
-    /* Emit line-segment pairs (a -> b) so THREE.LineSegments renders directly */
-    for (int e = 0; e < ec; e++) {
-        const maix_vec3d_node_t *a = &nodes[edges[e].a];
-        const maix_vec3d_node_t *b = &nodes[edges[e].b];
-        cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(a->x));
-        cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(a->y));
-        cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(-a->z));
-        cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(b->x));
-        cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(b->y));
-        cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(-b->z));
-
-        cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(a->r / 255.0));
-        cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(a->g / 255.0));
-        cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(a->b / 255.0));
-        cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(b->r / 255.0));
-        cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(b->g / 255.0));
-        cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(b->b / 255.0));
+    if (tc > 0) {
+        for (int t = 0; t < tc; t++) {
+            const maix_vec3d_node_t *v[3] = {&nodes[tris[t].a], &nodes[tris[t].b], &nodes[tris[t].c]};
+            for (int k = 0; k < 3; k++) {
+                cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(v[k]->x));
+                cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(v[k]->y));
+                cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(-v[k]->z));
+                cJSON_AddItemToArray(uv_arr,  cJSON_CreateNumber(v[k]->tu / (float)MAIX_CAM_W));
+                cJSON_AddItemToArray(uv_arr,  cJSON_CreateNumber(1.0f - v[k]->tv / (float)MAIX_CAM_H));
+                cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(v[k]->r / 255.0));
+                cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(v[k]->g / 255.0));
+                cJSON_AddItemToArray(col_arr, cJSON_CreateNumber(v[k]->b / 255.0));
+            }
+        }
+    } else {
+        for (int e = 0; e < ec; e++) {
+            const maix_vec3d_node_t *a = &nodes[edges[e].a];
+            const maix_vec3d_node_t *b = &nodes[edges[e].b];
+            cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(a->x));
+            cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(a->y));
+            cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(-a->z));
+            cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(b->x));
+            cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(b->y));
+            cJSON_AddItemToArray(pos_arr, cJSON_CreateNumber(-b->z));
+        }
     }
 
-    /* Also include compact graph arrays for lightweight web preview */
+    /* Compact graph arrays for fast /3d viewer: [x, y, z, r, g, b, tu, tv] */
     cJSON *narr = cJSON_AddArrayToObject(root, "nodes");
     for (int i = 0; i < nc; i++) {
         cJSON *n = cJSON_CreateArray();
@@ -1190,6 +1552,8 @@ char *maix_vec3d_export_threejs_json(void)
         cJSON_AddItemToArray(n, cJSON_CreateNumber(nodes[i].r));
         cJSON_AddItemToArray(n, cJSON_CreateNumber(nodes[i].g));
         cJSON_AddItemToArray(n, cJSON_CreateNumber(nodes[i].b));
+        cJSON_AddItemToArray(n, cJSON_CreateNumber(nodes[i].tu));
+        cJSON_AddItemToArray(n, cJSON_CreateNumber(nodes[i].tv));
         cJSON_AddItemToArray(narr, n);
     }
     cJSON *earr = cJSON_AddArrayToObject(root, "edges");
@@ -1199,11 +1563,18 @@ char *maix_vec3d_export_threejs_json(void)
         cJSON_AddItemToArray(ed, cJSON_CreateNumber(edges[e].b));
         cJSON_AddItemToArray(earr, ed);
     }
+    cJSON *tarr = cJSON_AddArrayToObject(root, "triangles");
+    for (int t = 0; t < tc; t++) {
+        cJSON *tr = cJSON_CreateArray();
+        cJSON_AddItemToArray(tr, cJSON_CreateNumber(tris[t].a));
+        cJSON_AddItemToArray(tr, cJSON_CreateNumber(tris[t].b));
+        cJSON_AddItemToArray(tr, cJSON_CreateNumber(tris[t].c));
+        cJSON_AddItemToArray(tarr, tr);
+    }
 
     char *txt = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
-    free(nodes);
-    free(edges);
+    free(nodes); free(edges); free(tris);
     return txt;
 }
 
@@ -1211,43 +1582,63 @@ char *maix_vec3d_export_gltf_json(void)
 {
     maix_vec3d_node_t *nodes = (maix_vec3d_node_t *)heap_caps_malloc(MAIX_VEC3D_MAX_NODES * sizeof(maix_vec3d_node_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     maix_vec3d_edge_t *edges = (maix_vec3d_edge_t *)heap_caps_malloc(MAIX_VEC3D_MAX_EDGES * sizeof(maix_vec3d_edge_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!nodes || !edges) {
-        free(nodes);
-        free(edges);
+    maix_vec3d_tri_t  *tris  = (maix_vec3d_tri_t  *)heap_caps_malloc(MAIX_VEC3D_MAX_TRIS  * sizeof(maix_vec3d_tri_t),  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nodes || !edges || !tris) {
+        free(nodes); free(edges); free(tris);
         return NULL;
     }
-    int nc = 0, ec = 0;
+    int nc = 0, ec = 0, tc = 0;
+    bool has_tex = false;
 
-    if (s_lock && s_wk.nodes && s_wk.edges) {
+    if (s_lock && s_wk.nodes && s_wk.edges && s_wk.tris) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         nc = s_node_cnt;
         ec = s_edge_cnt;
+        tc = s_tri_cnt;
+        has_tex = s_st.has_texture;
         if (nc > 0) memcpy(nodes, s_wk.nodes, (size_t)nc * sizeof(nodes[0]));
         if (ec > 0) memcpy(edges, s_wk.edges, (size_t)ec * sizeof(edges[0]));
+        if (tc > 0) memcpy(tris,  s_wk.tris,  (size_t)tc * sizeof(tris[0]));
         xSemaphoreGive(s_lock);
     }
     if (nc == 0) {
-        /* Emit single origin node so glTF is always schema-valid */
         memset(&nodes[0], 0, sizeof(nodes[0]));
         nc = 1;
     }
 
-    /* Pack binary buffer: float32 POSITION[nc*3] + float32 COLOR_0[nc*3] + uint16 INDICES[ec*2] */
+    /* Encode cut-out 8-neighbor Gaussian triangle texture atlas to embedded JPEG data URI */
+    char *tex_uri = NULL;
+    if (has_tex && tc > 0) {
+        uint8_t *jpg = (uint8_t *)heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        size_t jlen = 0;
+        if (jpg && maix_vec3d_export_texture_jpeg(jpg, 96 * 1024, &jlen) && jlen > 0) {
+            char *jb64 = base64_encode(jpg, jlen);
+            if (jb64) {
+                size_t ulen = strlen(jb64) + 32;
+                tex_uri = (char *)heap_caps_malloc(ulen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (tex_uri) snprintf(tex_uri, ulen, "data:image/jpeg;base64,%s", jb64);
+                free(jb64);
+            }
+        }
+        free(jpg);
+    }
+
+    bool use_tris = (tc > 0);
+    int idx_cnt = use_tris ? (tc * 3) : (ec > 0 ? ec * 2 : 2);
     size_t pos_bytes = (size_t)nc * 3 * sizeof(float);
-    size_t col_bytes = (size_t)nc * 3 * sizeof(float);
-    size_t idx_bytes = (size_t)(ec > 0 ? ec * 2 : 2) * sizeof(uint16_t);
-    size_t tot_bytes = pos_bytes + col_bytes + idx_bytes;
+    size_t uv_bytes  = (size_t)nc * 2 * sizeof(float);
+    size_t idx_bytes = (size_t)idx_cnt * sizeof(uint16_t);
+    size_t tot_bytes = pos_bytes + uv_bytes + idx_bytes;
 
     uint8_t *bin = (uint8_t *)heap_caps_calloc(1, tot_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!bin) {
-        free(nodes);
-        free(edges);
+        free(tex_uri); free(nodes); free(edges); free(tris);
         return NULL;
     }
 
     float *pbuf = (float *)bin;
-    float *cbuf = (float *)(bin + pos_bytes);
-    uint16_t *ibuf = (uint16_t *)(bin + pos_bytes + col_bytes);
+    float *tbuf = (float *)(bin + pos_bytes);
+    uint16_t *ibuf = (uint16_t *)(bin + pos_bytes + uv_bytes);
 
     float minp[3] = {1e9f, 1e9f, 1e9f};
     float maxp[3] = {-1e9f, -1e9f, -1e9f};
@@ -1260,12 +1651,16 @@ char *maix_vec3d_export_gltf_json(void)
         if (py > maxp[1]) maxp[1] = py;
         if (pz < minp[2]) minp[2] = pz;
         if (pz > maxp[2]) maxp[2] = pz;
-        cbuf[i * 3 + 0] = nodes[i].r / 255.0f;
-        cbuf[i * 3 + 1] = nodes[i].g / 255.0f;
-        cbuf[i * 3 + 2] = nodes[i].b / 255.0f;
+        tbuf[i * 2 + 0] = nodes[i].tu / (float)MAIX_CAM_W;
+        tbuf[i * 2 + 1] = nodes[i].tv / (float)MAIX_CAM_H;
     }
-    int idx_cnt = ec > 0 ? ec * 2 : 2;
-    if (ec > 0) {
+    if (use_tris) {
+        for (int t = 0; t < tc; t++) {
+            ibuf[t * 3 + 0] = tris[t].a;
+            ibuf[t * 3 + 1] = tris[t].b;
+            ibuf[t * 3 + 2] = tris[t].c;
+        }
+    } else if (ec > 0) {
         for (int e = 0; e < ec; e++) {
             ibuf[e * 2 + 0] = edges[e].a;
             ibuf[e * 2 + 1] = edges[e].b;
@@ -1274,20 +1669,19 @@ char *maix_vec3d_export_gltf_json(void)
 
     char *b64 = base64_encode(bin, tot_bytes);
     free(bin);
-    free(nodes);
-    free(edges);
-    if (!b64) return NULL;
+    free(nodes); free(edges); free(tris);
+    if (!b64) { free(tex_uri); return NULL; }
 
     size_t uri_len = strlen(b64) + 40;
     char *uri = (char *)heap_caps_malloc(uri_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!uri) { free(b64); return NULL; }
+    if (!uri) { free(b64); free(tex_uri); return NULL; }
     snprintf(uri, uri_len, "data:application/octet-stream;base64,%s", b64);
     free(b64);
 
     cJSON *root = cJSON_CreateObject();
     cJSON *asset = cJSON_AddObjectToObject(root, "asset");
     cJSON_AddStringToObject(asset, "version", "2.0");
-    cJSON_AddStringToObject(asset, "generator", "ESP32-P4-EYE MaixOS Vec3D");
+    cJSON_AddStringToObject(asset, "generator", "ESP32-P4-EYE MaixOS Textured Vec3D");
     cJSON_AddNumberToObject(root, "scene", 0);
 
     cJSON *scenes = cJSON_AddArrayToObject(root, "scenes");
@@ -1299,7 +1693,7 @@ char *maix_vec3d_export_gltf_json(void)
     cJSON *gnodes = cJSON_AddArrayToObject(root, "nodes");
     cJSON *gn = cJSON_CreateObject();
     cJSON_AddNumberToObject(gn, "mesh", 0);
-    cJSON_AddStringToObject(gn, "name", "Vec3D_Wireframe");
+    cJSON_AddStringToObject(gn, "name", "Vec3D_TexturedMesh");
     cJSON_AddItemToArray(gnodes, gn);
 
     cJSON *meshes = cJSON_AddArrayToObject(root, "meshes");
@@ -1308,11 +1702,39 @@ char *maix_vec3d_export_gltf_json(void)
     cJSON *pr = cJSON_CreateObject();
     cJSON *pa = cJSON_AddObjectToObject(pr, "attributes");
     cJSON_AddNumberToObject(pa, "POSITION", 0);
-    cJSON_AddNumberToObject(pa, "COLOR_0", 1);
+    cJSON_AddNumberToObject(pa, "TEXCOORD_0", 1);
     cJSON_AddNumberToObject(pr, "indices", 2);
-    cJSON_AddNumberToObject(pr, "mode", 1); /* 1 = GL_LINES */
+    cJSON_AddNumberToObject(pr, "mode", use_tris ? 4 : 1); /* 4 = GL_TRIANGLES, 1 = GL_LINES */
+    if (tex_uri) {
+        cJSON_AddNumberToObject(pr, "material", 0);
+    }
     cJSON_AddItemToArray(prims, pr);
     cJSON_AddItemToArray(meshes, mesh);
+
+    if (tex_uri) {
+        cJSON *mats = cJSON_AddArrayToObject(root, "materials");
+        cJSON *mat = cJSON_CreateObject();
+        cJSON_AddStringToObject(mat, "name", "GaussianTriAtlas");
+        cJSON_AddBoolToObject(mat, "doubleSided", true);
+        cJSON *pbr = cJSON_AddObjectToObject(mat, "pbrMetallicRoughness");
+        cJSON *bct = cJSON_AddObjectToObject(pbr, "baseColorTexture");
+        cJSON_AddNumberToObject(bct, "index", 0);
+        cJSON_AddNumberToObject(pbr, "metallicFactor", 0.0);
+        cJSON_AddNumberToObject(pbr, "roughnessFactor", 0.9);
+        cJSON_AddItemToArray(mats, mat);
+
+        cJSON *texs = cJSON_AddArrayToObject(root, "textures");
+        cJSON *tx = cJSON_CreateObject();
+        cJSON_AddNumberToObject(tx, "source", 0);
+        cJSON_AddItemToArray(texs, tx);
+
+        cJSON *imgs = cJSON_AddArrayToObject(root, "images");
+        cJSON *im = cJSON_CreateObject();
+        cJSON_AddStringToObject(im, "mimeType", "image/jpeg");
+        cJSON_AddStringToObject(im, "uri", tex_uri);
+        cJSON_AddItemToArray(imgs, im);
+        free(tex_uri);
+    }
 
     cJSON *bufs = cJSON_AddArrayToObject(root, "buffers");
     cJSON *bf = cJSON_CreateObject();
@@ -1329,11 +1751,11 @@ char *maix_vec3d_export_gltf_json(void)
 
     cJSON *bv1 = cJSON_CreateObject();
     cJSON_AddNumberToObject(bv1, "buffer", 0); cJSON_AddNumberToObject(bv1, "byteOffset", (double)pos_bytes);
-    cJSON_AddNumberToObject(bv1, "byteLength", (double)col_bytes); cJSON_AddNumberToObject(bv1, "target", 34962);
+    cJSON_AddNumberToObject(bv1, "byteLength", (double)uv_bytes); cJSON_AddNumberToObject(bv1, "target", 34962);
     cJSON_AddItemToArray(bvs, bv1);
 
     cJSON *bv2 = cJSON_CreateObject();
-    cJSON_AddNumberToObject(bv2, "buffer", 0); cJSON_AddNumberToObject(bv2, "byteOffset", (double)(pos_bytes + col_bytes));
+    cJSON_AddNumberToObject(bv2, "buffer", 0); cJSON_AddNumberToObject(bv2, "byteOffset", (double)(pos_bytes + uv_bytes));
     cJSON_AddNumberToObject(bv2, "byteLength", (double)idx_bytes); cJSON_AddNumberToObject(bv2, "target", 34963);
     cJSON_AddItemToArray(bvs, bv2);
 
@@ -1351,7 +1773,7 @@ char *maix_vec3d_export_gltf_json(void)
 
     cJSON *ac1 = cJSON_CreateObject();
     cJSON_AddNumberToObject(ac1, "bufferView", 1); cJSON_AddNumberToObject(ac1, "componentType", 5126);
-    cJSON_AddNumberToObject(ac1, "count", nc); cJSON_AddStringToObject(ac1, "type", "VEC3");
+    cJSON_AddNumberToObject(ac1, "count", nc); cJSON_AddStringToObject(ac1, "type", "VEC2");
     cJSON_AddItemToArray(accs, ac1);
 
     cJSON *ac2 = cJSON_CreateObject();
@@ -1367,19 +1789,33 @@ char *maix_vec3d_export_gltf_json(void)
 esp_err_t maix_vec3d_save_files(char *out_path, size_t out_path_cap)
 {
     s_save_idx++;
-    char p_three[96], p_gltf[96];
+    char p_three[96], p_gltf[96], p_tex[96];
     if (maix_hw_sd_mounted()) {
         snprintf(p_three, sizeof(p_three), "%s/models/vec3d_%04lu.three.json", MAIX_SD_ROOT, (unsigned long)s_save_idx);
         snprintf(p_gltf,  sizeof(p_gltf),  "%s/models/vec3d_%04lu.gltf",       MAIX_SD_ROOT, (unsigned long)s_save_idx);
+        snprintf(p_tex,   sizeof(p_tex),   "%s/models/vec3d_%04lu_tex.jpg",    MAIX_SD_ROOT, (unsigned long)s_save_idx);
     } else {
         snprintf(p_three, sizeof(p_three), "%s/vec3d_%04lu.three.json", MAIX_SPIFFS_ROOT, (unsigned long)s_save_idx);
         snprintf(p_gltf,  sizeof(p_gltf),  "%s/vec3d_%04lu.gltf",       MAIX_SPIFFS_ROOT, (unsigned long)s_save_idx);
+        snprintf(p_tex,   sizeof(p_tex),   "%s/vec3d_%04lu_tex.jpg",    MAIX_SPIFFS_ROOT, (unsigned long)s_save_idx);
     }
 
-    char *jthree = maix_vec3d_export_threejs_json();
-    char *jgltf  = maix_vec3d_export_gltf_json();
     bool ok = false;
+    /* 1. Save cut-out 8-neighbor Gaussian triangle texture atlas as JPEG */
+    uint8_t *jpg = (uint8_t *)heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t jlen = 0;
+    if (jpg && maix_vec3d_export_texture_jpeg(jpg, 96 * 1024, &jlen) && jlen > 0) {
+        FILE *f = fopen(p_tex, "wb");
+        if (f) {
+            fwrite(jpg, 1, jlen, f);
+            fclose(f);
+            ok = true;
+        }
+    }
+    free(jpg);
 
+    /* 2. Save Three.js BufferGeometry JSON */
+    char *jthree = maix_vec3d_export_threejs_json();
     if (jthree) {
         FILE *f = fopen(p_three, "wb");
         if (f) {
@@ -1389,6 +1825,9 @@ esp_err_t maix_vec3d_save_files(char *out_path, size_t out_path_cap)
         }
         free(jthree);
     }
+
+    /* 3. Save self-contained textured glTF 2.0 */
+    char *jgltf = maix_vec3d_export_gltf_json();
     if (jgltf) {
         FILE *f = fopen(p_gltf, "wb");
         if (f) {
@@ -1402,7 +1841,7 @@ esp_err_t maix_vec3d_save_files(char *out_path, size_t out_path_cap)
     if (ok) {
         strlcpy(s_st.last_saved, p_gltf, sizeof(s_st.last_saved));
         if (out_path && out_path_cap > 0) strlcpy(out_path, p_gltf, out_path_cap);
-        ESP_LOGI(TAG, "Saved 3D vector model: %s & %s", p_three, p_gltf);
+        ESP_LOGI(TAG, "Saved textured 3D model: %s, %s, %s", p_gltf, p_three, p_tex);
         return ESP_OK;
     }
     return ESP_FAIL;
