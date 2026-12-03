@@ -12,6 +12,7 @@ Standalone MaixCAM 2-inspired firmware ROM for the **Espressif ESP32-P4-EYE** (`
   - **Find Blobs**: Real-time CIE-LAB color blob tracker (Red / Green / Blue / Yellow presets via encoder)
   - **QR Scanner**: Real-time QR finder-pattern detector & bounding box overlay
   - **Line / Edge / Motion**: Robotics line follower + Sobel edge overlay + motion detector (cycle modes with encoder)
+  - **3D Vector SfM**: Multi-channel 2nd-derivative (LoG zero-crossings) edge extraction → top-N Hessian crossing nodes → edge-verified straight vector graph → pyramidal KLT tracking + relative-speed motion parallax 3D reconstruction → on-device 3D wireframe viewer (external I2C MPU6050/QMI8658 IMU, visual gyro, or wheel orbit) + **Three.js (`.three.json`) & glTF 2.0 (`.gltf`)** export + interactive `/3d` browser viewer with Phone IMU tilt-to-orbit
   - **Py Apps**: Run `/sdcard/scripts/*.py` and `/spiffs/*.py` directly from the launcher
   - **Audio Mic**: Live onboard PDM microphone waveform, VU meter, and 2s WAV recording
   - **Bluetooth LE (C6)**: Onboard ESP32-C6 BLE 5.3 via `esp_hosted` VHCI + NimBLE — active scan, Just Works pairing/bonding, GATT/LE Audio (`PACS`/`ASCS`/`VCS`/`BAS`/`HID`) discovery, and LE Audio Volume Control (`VCS`) *(BLE-only; C6 has no Classic BR/EDR A2DP radio)*

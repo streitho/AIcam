@@ -16,6 +16,7 @@ typedef enum {
     MAIX_APP_BLOBS,
     MAIX_APP_QR,
     MAIX_APP_LINE_EDGE,
+    MAIX_APP_VEC3D,
     MAIX_APP_PY_APPS,
     MAIX_APP_PY_LIVE,
     MAIX_APP_AUDIO,

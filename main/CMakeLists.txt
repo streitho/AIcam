@@ -8,6 +8,7 @@ idf_component_register(
         "maix_comm.c"
         "maix_camera.c"
         "maix_cv.c"
+        "maix_vec3d.c"
         "maix_ai.cpp"
         "maix_py.c"
         "maix_ui.c"

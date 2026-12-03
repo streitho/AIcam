@@ -5,6 +5,7 @@
 #include "maix_hw.h"
 #include "maix_py.h"
 #include "maix_ui.h"
+#include "maix_vec3d.h"
 #include "maix_wifi.h"
 
 #include <dirent.h>
@@ -44,6 +45,74 @@ static const char k_fullscreen_html[] =
 "go();"
 "</script></body></html>";
 
+/* Interactive 3D Vector Model Viewer (/3d) — offline-ready canvas 3D engine +
+ * Phone IMU (DeviceOrientationEvent) tilt-to-orbit + Three.js JSON & glTF 2.0 download */
+static const char k_vec3d_html[] =
+"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>MaixP4-EYE 3D Vector Model</title><style>"
+"html,body{margin:0;height:100%;background:#060a16;color:#e2e8f0;font-family:system-ui,sans-serif;overflow:hidden}"
+"#c{width:100vw;height:100vh;display:block;touch-action:none}"
+".bar{position:fixed;top:10px;left:10px;right:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;z-index:2}"
+"button,a.btn{background:rgba(19,27,49,.85);color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none}"
+"button:hover,a.btn:hover{border-color:#00f5d4}button.on{background:#0f766e;border-color:#14b8a6}"
+"#st{font-size:12px;color:#38bdf8;margin-left:auto;background:rgba(6,10,22,.7);padding:4px 8px;border-radius:6px}"
+"</style></head><body>"
+"<div class='bar'>"
+"<button id='bLive' class='on' onclick='toggleLive()'>Live: ON</button>"
+"<button id='bImu' onclick='toggleImu()'>Phone IMU: OFF</button>"
+"<button onclick='resetView()'>Reset View</button>"
+"<button onclick=\"fetch('/api/vec3d/save',{method:'POST'}).then(r=>r.text()).then(alert)\">Save SD</button>"
+"<a class='btn' href='/api/vec3d/model' download='vec3d_model.three.json'>.three.json</a>"
+"<a class='btn' href='/api/vec3d/gltf' download='vec3d_model.gltf'>.gltf</a>"
+"<a class='btn' href='/ide'>Web IDE</a>"
+"<span id='st'>Loading...</span></div>"
+"<canvas id='c'></canvas><script>"
+"const cv=document.getElementById('c'),ctx=cv.getContext('2d');"
+"let W=0,H=0,nodes=[],edges=[],yaw=0,pitch=0,dist=2.8,drag=false,lx=0,ly=0,live=true,imu=false,imuBase=null;"
+"function resize(){W=cv.width=innerWidth*devicePixelRatio;H=cv.height=innerHeight*devicePixelRatio;}"
+"addEventListener('resize',resize);resize();"
+"cv.onpointerdown=e=>{drag=true;lx=e.clientX;ly=e.clientY;};"
+"addEventListener('pointerup',()=>drag=false);"
+"addEventListener('pointermove',e=>{if(!drag)return;yaw+=(e.clientX-lx)*0.45;pitch=Math.max(-85,Math.min(85,pitch+(e.clientY-ly)*0.45));lx=e.clientX;ly=e.clientY;});"
+"cv.onwheel=e=>{e.preventDefault();dist=Math.max(0.8,Math.min(8,dist+e.deltaY*0.002));};"
+"function resetView(){yaw=0;pitch=0;dist=2.8;imuBase=null;}"
+"function toggleLive(){live=!live;document.getElementById('bLive').textContent='Live: '+(live?'ON':'OFF');document.getElementById('bLive').classList.toggle('on',live);}"
+"async function toggleImu(){"
+"if(!imu&&typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function'){"
+"try{await DeviceOrientationEvent.requestPermission();}catch(e){}}"
+"imu=!imu;imuBase=null;document.getElementById('bImu').textContent='Phone IMU: '+(imu?'ON':'OFF');document.getElementById('bImu').classList.toggle('on',imu);}"
+"addEventListener('deviceorientation',e=>{if(!imu||e.alpha==null)return;"
+"if(!imuBase)imuBase={a:e.alpha,b:e.beta||0};"
+"yaw=(e.alpha-imuBase.a)*1.4;pitch=Math.max(-80,Math.min(80,((e.beta||0)-imuBase.b)*1.2));});"
+"async function poll(){if(!live)return;try{const j=await(await fetch('/api/vec3d/model')).json();"
+"nodes=j.nodes||[];edges=j.edges||[];"
+"document.getElementById('st').textContent=`Nodes:${nodes.length} Edges:${edges.length} Y:${yaw.toFixed(0)} P:${pitch.toFixed(0)}`;"
+"}catch(e){}}"
+"function proj(x,y,z,cx,cy,cz,cyw,syw,cp,sp){"
+"let px=x-cx,py=y-cy,pz=z-cz;"
+"let x1=px*cyw+pz*syw,z1=-px*syw+pz*cyw;"
+"let y2=py*cp-z1*sp,z2=py*sp+z1*cp+dist;"
+"if(z2<0.2)return null;const f=Math.min(W,H)*0.65/z2;"
+"return [W/2+x1*f,H/2-y2*f,z2];}"
+"function draw(){ctx.fillStyle='#060a16';ctx.fillRect(0,0,W,H);"
+"let cx=0,cy=0,cz=-1.25;if(nodes.length){cz=0;for(const n of nodes){cx+=n[0];cy+=n[1];cz+=n[2];}cx/=nodes.length;cy/=nodes.length;cz/=nodes.length;}"
+"const yr=yaw*Math.PI/180,pr=pitch*Math.PI/180,cyw=Math.cos(yr),syw=Math.sin(yr),cp=Math.cos(pr),sp=Math.sin(pr);"
+"ctx.strokeStyle='#17243d';ctx.lineWidth=1;"
+"for(let g=-3;g<=3;g++){const a=proj(cx+g*0.45,cy-0.8,cz-1.35,cx,cy,cz,cyw,syw,cp,sp),b=proj(cx+g*0.45,cy-0.8,cz+1.35,cx,cy,cz,cyw,syw,cp,sp);"
+"if(a&&b){ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}"
+"const c=proj(cx-1.35,cy-0.8,cz+g*0.45,cx,cy,cz,cyw,syw,cp,sp),d=proj(cx+1.35,cy-0.8,cz+g*0.45,cx,cy,cz,cyw,syw,cp,sp);"
+"if(c&&d){ctx.beginPath();ctx.moveTo(c[0],c[1]);ctx.lineTo(d[0],d[1]);ctx.stroke();}}"
+"const P=nodes.map(n=>proj(n[0],n[1],n[2],cx,cy,cz,cyw,syw,cp,sp));"
+"ctx.lineWidth=1.6*devicePixelRatio;"
+"for(const e of edges){const a=P[e[0]],b=P[e[1]];if(!a||!b)continue;"
+"const n=nodes[e[0]];ctx.strokeStyle=`rgb(${Math.max(40,n[3])},${Math.max(120,n[4])},${Math.max(140,n[5])})`;"
+"ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}"
+"for(let i=0;i<P.length;i++){const p=P[i];if(!p)continue;const n=nodes[i];"
+"ctx.fillStyle=`rgb(${Math.max(80,n[3])},${Math.max(180,n[4])},${Math.max(160,n[5])})`;"
+"ctx.beginPath();ctx.arc(p[0],p[1],Math.max(2,5/p[2])*devicePixelRatio,0,6.28);ctx.fill();}"
+"requestAnimationFrame(draw);}poll();setInterval(poll,450);draw();"
+"</script></body></html>";
+
 /* Embedded offline-ready MaixVision Web IDE */
 static const char k_index_html[] =
 "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -74,9 +143,11 @@ static const char k_index_html[] =
 "<button onclick=\"setApp('blobs')\">Blobs</button>"
 "<button onclick=\"setApp('qr')\">QR</button>"
 "<button onclick=\"setApp('line')\">Line/Edge</button>"
+"<button onclick=\"setApp('vec3d')\">3D Vec</button>"
 "<button onclick=\"setApp('audio')\">Mic</button>"
 "<button onclick=\"setApp('ble')\">BLE</button>"
 "<button onclick=\"setApp('launcher')\">Launcher</button>"
+"<a href='/3d' target='_blank' style='color:#38bdf8;font-size:12px;margin-left:4px'>Open 3D</a>"
 "</div>"
 "<div class='row'>"
 "<button class='pri' onclick='snap()'>Snapshot</button>"
@@ -279,6 +350,7 @@ static esp_err_t h_app(httpd_req_t *req)
     else if (strcmp(b, "blobs") == 0) maix_ui_set_app(MAIX_APP_BLOBS);
     else if (strcmp(b, "qr") == 0) maix_ui_set_app(MAIX_APP_QR);
     else if (strcmp(b, "line") == 0) maix_ui_set_app(MAIX_APP_LINE_EDGE);
+    else if (strcmp(b, "vec3d") == 0) maix_ui_set_app(MAIX_APP_VEC3D);
     else if (strcmp(b, "audio") == 0) maix_ui_set_app(MAIX_APP_AUDIO);
     else if (strcmp(b, "ble") == 0) maix_ui_set_app(MAIX_APP_BLE);
     else maix_ui_set_app(MAIX_APP_LAUNCHER);
@@ -564,6 +636,47 @@ static esp_err_t h_ble_volume(httpd_req_t *req)
     return httpd_resp_sendstr(req, err == ESP_OK ? "OK" : "VCS unsupported");
 }
 
+static esp_err_t h_vec3d_page(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, k_vec3d_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_vec3d_model(httpd_req_t *req)
+{
+    char *txt = maix_vec3d_export_threejs_json();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_vec3d_gltf(httpd_req_t *req)
+{
+    char *txt = maix_vec3d_export_gltf_json();
+    httpd_resp_set_type(req, "model/gltf+json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_vec3d_save(httpd_req_t *req)
+{
+    char path[96] = {0};
+    if (maix_vec3d_save_files(path, sizeof(path)) == ESP_OK) {
+        return httpd_resp_sendstr(req, path);
+    }
+    return httpd_resp_sendstr(req, "Save failed");
+}
+
+static esp_err_t h_vec3d_reset(httpd_req_t *req)
+{
+    maix_vec3d_reset();
+    return httpd_resp_sendstr(req, "RESET");
+}
+
 /* Dedicated Port 81 MJPEG Streamer */
 static esp_err_t h_mjpeg_stream(httpd_req_t *req)
 {
@@ -599,7 +712,7 @@ esp_err_t maix_web_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.ctrl_port = 32768;
-    cfg.max_uri_handlers = 24;
+    cfg.max_uri_handlers = 28;
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
 
@@ -631,6 +744,11 @@ esp_err_t maix_web_start(void)
         {"/api/ble/connect",    HTTP_POST, h_ble_connect,    NULL},
         {"/api/ble/disconnect", HTTP_POST, h_ble_disconnect, NULL},
         {"/api/ble/volume",     HTTP_POST, h_ble_volume,     NULL},
+        {"/3d",                 HTTP_GET,  h_vec3d_page,     NULL},
+        {"/api/vec3d/model",    HTTP_GET,  h_vec3d_model,    NULL},
+        {"/api/vec3d/gltf",     HTTP_GET,  h_vec3d_gltf,     NULL},
+        {"/api/vec3d/save",     HTTP_POST, h_vec3d_save,     NULL},
+        {"/api/vec3d/reset",    HTTP_POST, h_vec3d_reset,    NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(s_srv_ide, &uris[i]);

@@ -6,6 +6,7 @@
 #include "maix_cv.h"
 #include "maix_hw.h"
 #include "maix_py.h"
+#include "maix_vec3d.h"
 #include "maix_wifi.h"
 
 #include <dirent.h>
@@ -78,6 +79,7 @@ const char *maix_ui_app_name(maix_app_id_t app)
     case MAIX_APP_BLOBS:     return "Find Blobs";
     case MAIX_APP_QR:        return "QR Scanner";
     case MAIX_APP_LINE_EDGE: return "Line/Edge";
+    case MAIX_APP_VEC3D:     return "3D Vector";
     case MAIX_APP_PY_APPS:   return "Py Apps";
     case MAIX_APP_PY_LIVE:   return "MaixPy";
     case MAIX_APP_AUDIO:     return "Audio Mic";
@@ -185,6 +187,25 @@ static void on_live_action_click(lv_event_t *e)
         s_sub_mode = (s_sub_mode + 1) & 3;
     } else if (app == MAIX_APP_LINE_EDGE) {
         s_sub_mode = (s_sub_mode + 1) % 3;
+    } else if (app == MAIX_APP_VEC3D) {
+        if (act_indev && act_indev == s_indev_btn) {
+            /* Top side button (GPIO 3): Save Three.js (.three.json) + glTF 2.0 (.gltf) */
+            char path[96] = {0};
+            if (maix_vec3d_save_files(path, sizeof(path)) == ESP_OK) {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved 3D glTF+JSON!");
+            } else {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Save 3D failed");
+            }
+            s_cam_toast_until_us = esp_timer_get_time() + 1500000LL;
+        } else {
+            /* Top wheel press (GPIO 2): toggle SCAN (2nd-deriv SfM) <-> 3D VIEW */
+            maix_vec3d_mode_t nxt = (maix_vec3d_get_mode() == MAIX_VEC3D_MODE_SCAN)
+                                    ? MAIX_VEC3D_MODE_VIEW : MAIX_VEC3D_MODE_SCAN;
+            maix_vec3d_set_mode(nxt);
+            snprintf(s_cam_toast, sizeof(s_cam_toast),
+                     nxt == MAIX_VEC3D_MODE_VIEW ? "3D VIEW (Wheel=Orbit)" : "SCAN (Move cam for 3D)");
+            s_cam_toast_until_us = esp_timer_get_time() + 1400000LL;
+        }
     } else if (app == MAIX_APP_AUDIO) {
         char path[96];
         snprintf(path, sizeof(path), "%s/%s", maix_hw_storage_root(),
@@ -237,6 +258,44 @@ static void on_live_key(lv_event_t *e)
     } else if (s_cur_app == MAIX_APP_LINE_EDGE) {
         if (key == LV_KEY_RIGHT || key == LV_KEY_UP) s_sub_mode = (s_sub_mode + 1) % 3;
         else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) s_sub_mode = (s_sub_mode + 2) % 3;
+    } else if (s_cur_app == MAIX_APP_VEC3D) {
+        bool in_view = (maix_vec3d_get_mode() == MAIX_VEC3D_MODE_VIEW);
+        if (act_indev && act_indev == s_indev_btn) {
+            if (key == LV_KEY_LEFT) {
+                /* Middle side button (GPIO 4): Reset scan OR toggle Visual-Gyro/IMU in 3D view */
+                if (in_view) {
+                    bool vg = !maix_vec3d_get_visual_gyro();
+                    maix_vec3d_set_visual_gyro(vg);
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Visual Gyro: %s", vg ? "ON" : "OFF");
+                } else {
+                    maix_vec3d_reset();
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Reset 3D Nodes");
+                }
+                s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+            } else if (key == LV_KEY_RIGHT) {
+                /* Lower side button (GPIO 5): Wireframe-only in SCAN OR pitch step in 3D view */
+                if (in_view) {
+                    maix_vec3d_orbit_delta(0.0f, 15.0f);
+                } else {
+                    bool wf = !maix_vec3d_get_wireframe_only();
+                    maix_vec3d_set_wireframe_only(wf);
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), wf ? "Pure Vector View" : "RGB + Vector View");
+                    s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+                }
+            }
+        } else {
+            /* Top wheel: Orbit Yaw in 3D VIEW, or adjust top-N node count in SCAN */
+            if (in_view) {
+                if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_vec3d_orbit_delta(12.0f, 0.0f);
+                else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_vec3d_orbit_delta(-12.0f, 0.0f);
+            } else {
+                int tn = maix_vec3d_get_target_nodes();
+                if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_vec3d_set_target_nodes(tn + 8);
+                else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_vec3d_set_target_nodes(tn - 8);
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Top-N Nodes: %d", maix_vec3d_get_target_nodes());
+                s_cam_toast_until_us = esp_timer_get_time() + 1000000LL;
+            }
+        }
     }
 }
 
@@ -423,6 +482,7 @@ static void build_launcher_screen(void)
         {"Find Blobs",    "CIE-LAB Color Tracker",  MAIX_APP_BLOBS,     0x4A2545},
         {"QR Scanner",    "Finder + CommProtocol",  MAIX_APP_QR,        0x3B3355},
         {"Line / Edge",   "Follower / Sobel / Mot", MAIX_APP_LINE_EDGE, 0x2B4162},
+        {"3D Vector SfM", "2nd-Deriv -> 3D ThreeJS", MAIX_APP_VEC3D,    0x1B4965},
         {"Py Apps",       "Run MaixPy v4 Scripts",  MAIX_APP_PY_APPS,   0x1E4620},
         {"Audio Mic",     "PDM VU + WAV Recorder",  MAIX_APP_AUDIO,     0x513252},
         {"Bluetooth LE",  "C6 BLE Scan / Pair / LEA", MAIX_APP_BLE,     0x1A365D},
@@ -929,6 +989,21 @@ static void vision_worker_task(void *arg)
                     maix_comm_report_text(0x15, "MOTION");
                 }
                 snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "Motion:%s E=%.1f ENC=Mode", mot.detected ? "YES" : "no", mot.energy);
+            }
+        } else if (app == MAIX_APP_VEC3D) {
+            maix_vec3d_process_and_render(s_work_320);
+            if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
+            } else {
+                maix_vec3d_status_t vst;
+                maix_vec3d_get_status(&vst);
+                if (vst.mode == MAIX_VEC3D_MODE_VIEW) {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                             "3D N:%d E:%d | ENC=Scan B1=Save", vst.node_count, vst.edge_count);
+                } else {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                             "N:%d E:%d 3D:%.0f%% | ENC=View", vst.node_count, vst.edge_count, vst.depth_ready_pct);
+                }
             }
         }
 
