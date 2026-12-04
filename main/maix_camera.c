@@ -46,8 +46,9 @@ static volatile bool s_exp_apply_req = false;
 static volatile bool s_exp_auto_eval_req = false;
 static volatile uint32_t s_exp_target_us = 16667;
 static volatile bool s_iso_apply_req = false;
-static volatile bool s_iso_target_manual = false;
-static volatile uint16_t s_iso_target_val = 0; /* 0 = AUTO, else 100..3200 */
+static volatile bool s_iso_auto_eval_req = false;
+static volatile bool s_iso_target_manual = true;
+static volatile uint16_t s_iso_target_val = 100; /* 100..3200 */
 static uint16_t *s_raw_frame = NULL;    /* 320x240 RGB565 latest raw sensor frame */
 static uint32_t s_raw_seq = 0;
 
@@ -142,6 +143,21 @@ static int find_nearest_exp_idx(uint32_t us)
     return best;
 }
 
+static int find_nearest_iso_idx(uint16_t iso)
+{
+    int best = 1; /* Indices 1..k_iso_step_count-1 are manual ISO steps 100..3200 */
+    float log_v = logf((float)(iso >= 100 ? iso : 100));
+    float best_d = fabsf(log_v - logf((float)k_iso_steps[1]));
+    for (int i = 2; i < k_iso_step_count; i++) {
+        float d = fabsf(log_v - logf((float)k_iso_steps[i]));
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
 static uint32_t ov_read_exposure_us_locked(void)
 {
     uint8_t h = 0, m = 0, l = 0;
@@ -181,10 +197,67 @@ static void ov_write_aec_agc_mode_locked(bool exp_man, bool iso_man)
     ov_write_reg(OV2710_REG_AEC_MAN, mode);
 }
 
+/* Freeze current hardware exposure in manual AEC mode without altering brightness */
+static void ov_lock_current_exposure_locked(void)
+{
+    if (s_st.exp_manual) return;
+    if (s_ov_i2c) {
+        uint8_t h = 0, m = 0, l = 0;
+        if (ov_read_reg(OV2710_REG_EXP_H, &h) == ESP_OK &&
+            ov_read_reg(OV2710_REG_EXP_M, &m) == ESP_OK &&
+            ov_read_reg(OV2710_REG_EXP_L, &l) == ESP_OK) {
+            uint32_t exp_reg = ((uint32_t)(h & 0x0F) << 16) | ((uint32_t)m << 8) | (uint32_t)l;
+            float lines = (float)exp_reg / 16.0f;
+            uint32_t us = (uint32_t)(lines * ov_tline_us() + 0.5f);
+            if (us < k_exp_steps_us[0]) us = k_exp_steps_us[0];
+            s_st.exposure_us = us;
+            s_exp_idx = find_nearest_exp_idx(us);
+            ov_write_aec_agc_mode_locked(true, s_st.iso_manual);
+            ov_write_reg(OV2710_REG_EXP_H, (uint8_t)(h & 0x0F));
+            ov_write_reg(OV2710_REG_EXP_M, m);
+            ov_write_reg(OV2710_REG_EXP_L, l);
+        } else {
+            ov_write_aec_agc_mode_locked(true, s_st.iso_manual);
+        }
+    }
+    s_st.exp_manual = true;
+}
+
+/* Freeze current hardware ISO/gain in manual AGC mode without altering gain */
+static void ov_lock_current_iso_locked(void)
+{
+    if (s_st.iso_manual) return;
+    if (s_ov_i2c) {
+        uint8_t gh = 0, gl = 0;
+        if (ov_read_reg(OV2710_REG_GAIN_H, &gh) == ESP_OK &&
+            ov_read_reg(OV2710_REG_GAIN_L, &gl) == ESP_OK) {
+            float gain = ((float)(gl & 0x0F) / 16.0f + 1.0f) *
+                         (float)(((gh >> 0) & 1) + 1) *
+                         (float)(((gl >> 7) & 1) + 1) *
+                         (float)(((gl >> 6) & 1) + 1) *
+                         (float)(((gl >> 5) & 1) + 1) *
+                         (float)(((gl >> 4) & 1) + 1);
+            int iso = (int)(gain * 100.0f + 0.5f);
+            if (iso < 100) iso = 100;
+            if (iso > 6400) iso = 6400;
+            s_st.iso = (uint16_t)iso;
+            s_iso_idx = find_nearest_iso_idx(s_st.iso);
+            ov_write_aec_agc_mode_locked(s_st.exp_manual, true);
+            ov_write_reg(OV2710_REG_GAIN_H, gh);
+            ov_write_reg(OV2710_REG_GAIN_L, gl);
+        } else {
+            ov_write_aec_agc_mode_locked(s_st.exp_manual, true);
+        }
+    }
+    s_st.iso_manual = true;
+}
+
 static void ov_apply_manual_exposure(uint32_t us)
 {
     if (!s_i2c_lock) return;
     xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+    /* Changing exposure must never change ISO: lock current ISO first if not yet manual */
+    ov_lock_current_iso_locked();
     if (s_ov_i2c) {
         float tline = ov_tline_us();
         uint32_t lines = (uint32_t)((float)us / tline + 0.5f);
@@ -196,8 +269,7 @@ static void ov_apply_manual_exposure(uint32_t us)
 
         ov_write_reg(OV2710_REG_VTS_H, (uint8_t)((vts >> 8) & 0xFF));
         ov_write_reg(OV2710_REG_VTS_L, (uint8_t)(vts & 0xFF));
-        /* Lock manual AEC (and keep AGC manual if user selected manual ISO or hold steady) */
-        ov_write_aec_agc_mode_locked(true, s_st.iso_manual);
+        ov_write_aec_agc_mode_locked(true, true);
         ov_write_reg(OV2710_REG_EXP_H, (uint8_t)((exp_reg >> 16) & 0x0F));
         ov_write_reg(OV2710_REG_EXP_M, (uint8_t)((exp_reg >> 8) & 0xFF));
         ov_write_reg(OV2710_REG_EXP_L, (uint8_t)(exp_reg & 0xFF));
@@ -211,35 +283,79 @@ static void ov_apply_iso(bool manual, int step_idx)
 {
     if (!s_i2c_lock) return;
     xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
-    s_st.iso_manual = manual;
-    if (s_ov_i2c) {
-        ov_write_aec_agc_mode_locked(s_st.exp_manual, manual);
-        if (manual && step_idx >= 1 && step_idx < k_iso_step_count) {
-            ov_write_reg(OV2710_REG_GAIN_H, k_iso_reg_h[step_idx]);
-            ov_write_reg(OV2710_REG_GAIN_L, k_iso_reg_l[step_idx]);
-            s_st.iso = k_iso_steps[step_idx];
+    if (manual) {
+        /* Changing ISO must never change exposure: lock current exposure first if not yet manual */
+        ov_lock_current_exposure_locked();
+        s_st.iso_manual = true;
+        if (s_ov_i2c) {
+            ov_write_aec_agc_mode_locked(true, true);
+            if (step_idx >= 1 && step_idx < k_iso_step_count) {
+                ov_write_reg(OV2710_REG_GAIN_H, k_iso_reg_h[step_idx]);
+                ov_write_reg(OV2710_REG_GAIN_L, k_iso_reg_l[step_idx]);
+                s_st.iso = k_iso_steps[step_idx];
+            } else {
+                s_st.iso = ov_read_iso_locked();
+            }
         } else {
-            s_st.iso = ov_read_iso_locked();
+            s_st.iso = (step_idx >= 1 && step_idx < k_iso_step_count) ? k_iso_steps[step_idx] : 100;
         }
     } else {
-        s_st.iso = (manual && step_idx >= 1 && step_idx < k_iso_step_count) ? k_iso_steps[step_idx] : 100;
+        s_st.iso_manual = false;
+        if (s_ov_i2c) {
+            ov_write_aec_agc_mode_locked(s_st.exp_manual, false);
+            s_st.iso = ov_read_iso_locked();
+        } else {
+            s_st.iso = 100;
+        }
     }
     xSemaphoreGive(s_i2c_lock);
 }
 
-static void ov_enable_auto_aec(void)
+/* Startup only: let both AEC & AGC converge before locking both as manual */
+static void ov_enable_auto_both(void)
 {
     if (!s_i2c_lock) return;
     xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
     if (s_ov_i2c) {
         ov_write_reg(OV2710_REG_VTS_H, (uint8_t)((OV2710_VTS_DEFAULT >> 8) & 0xFF));
         ov_write_reg(OV2710_REG_VTS_L, (uint8_t)(OV2710_VTS_DEFAULT & 0xFF));
-        ov_write_aec_agc_mode_locked(false, s_st.iso_manual);
+        ov_write_aec_agc_mode_locked(false, false);
     }
+    s_st.exp_manual = false;
+    s_st.iso_manual = false;
     xSemaphoreGive(s_i2c_lock);
 }
 
-static void evaluate_frame_exposure_optimum(const uint16_t *fb, uint16_t w, uint16_t h)
+/* Auto-optimize exposure ONLY: keep ISO locked so ISO does not change */
+static void ov_enable_auto_aec_only(void)
+{
+    if (!s_i2c_lock) return;
+    xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+    ov_lock_current_iso_locked();
+    if (s_ov_i2c) {
+        ov_write_reg(OV2710_REG_VTS_H, (uint8_t)((OV2710_VTS_DEFAULT >> 8) & 0xFF));
+        ov_write_reg(OV2710_REG_VTS_L, (uint8_t)(OV2710_VTS_DEFAULT & 0xFF));
+        ov_write_aec_agc_mode_locked(false, true);
+    }
+    s_st.exp_manual = false;
+    xSemaphoreGive(s_i2c_lock);
+}
+
+/* Auto-optimize ISO ONLY: keep exposure locked so exposure does not change */
+static void ov_enable_auto_agc_only(void)
+{
+    if (!s_i2c_lock) return;
+    xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+    ov_lock_current_exposure_locked();
+    if (s_ov_i2c) {
+        ov_write_aec_agc_mode_locked(true, false);
+    }
+    s_st.iso_manual = false;
+    xSemaphoreGive(s_i2c_lock);
+}
+
+static void measure_frame_luma(const uint16_t *fb, uint16_t w, uint16_t h,
+                               float *out_mean_y, float *out_hi_pct)
 {
     /* Compute scene mean luminance + clipped highlight ratio on center-weighted 320x240 frame */
     uint64_t sum_y = 0;
@@ -257,13 +373,24 @@ static void evaluate_frame_exposure_optimum(const uint16_t *fb, uint16_t w, uint
             cnt++;
         }
     }
-    float mean_y = cnt > 0 ? (float)sum_y / (float)cnt : 120.0f;
-    float hi_pct = cnt > 0 ? (100.0f * (float)hi_clip / (float)cnt) : 0.0f;
+    *out_mean_y = cnt > 0 ? (float)sum_y / (float)cnt : 120.0f;
+    *out_hi_pct = cnt > 0 ? (100.0f * (float)hi_clip / (float)cnt) : 0.0f;
+}
+
+static void evaluate_frame_exposure_optimum(const uint16_t *fb, uint16_t w, uint16_t h,
+                                            bool lock_converged_iso)
+{
+    float mean_y = 120.0f, hi_pct = 0.0f;
+    measure_frame_luma(fb, w, h, &mean_y, &hi_pct);
 
     uint32_t cur_us = s_st.exposure_us;
+    uint16_t cur_iso = s_st.iso ? s_st.iso : 100;
     if (s_i2c_lock) {
         xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
-        if (s_ov_i2c) cur_us = ov_read_exposure_us_locked();
+        if (s_ov_i2c) {
+            cur_us = ov_read_exposure_us_locked();
+            if (lock_converged_iso) cur_iso = ov_read_iso_locked();
+        }
         xSemaphoreGive(s_i2c_lock);
     }
 
@@ -271,6 +398,16 @@ static void evaluate_frame_exposure_optimum(const uint16_t *fb, uint16_t w, uint
     float corr = 118.0f / (mean_y > 16.0f ? mean_y : 16.0f);
     if (hi_pct > 5.0f) corr *= 0.72f;
     else if (hi_pct > 2.5f) corr *= 0.85f;
+
+    if (lock_converged_iso) {
+        /* Startup: snap & lock converged ISO as manual, compensating exposure for snap ratio */
+        s_iso_idx = find_nearest_iso_idx(cur_iso);
+        uint16_t snapped_iso = k_iso_steps[s_iso_idx];
+        corr *= (float)cur_iso / (float)snapped_iso;
+        ov_apply_iso(true, s_iso_idx);
+        s_st.iso_evaluating = false;
+    }
+
     if (corr < 0.45f) corr = 0.45f;
     if (corr > 2.20f) corr = 2.20f;
 
@@ -280,11 +417,43 @@ static void evaluate_frame_exposure_optimum(const uint16_t *fb, uint16_t w, uint
 
     s_exp_idx = find_nearest_exp_idx(opt_us);
     uint32_t snapped_us = k_exp_steps_us[s_exp_idx];
+    /* Take optimized exposure and lock it as manually set (exp_manual stays true) */
     ov_apply_manual_exposure(snapped_us);
-    s_st.exp_manual = false;
     s_st.exp_evaluating = false;
-    ESP_LOGI(TAG, "Auto-evaluated optimum exposure: meanY=%.1f hi=%.1f%% cur=%luus -> opt=%luus",
-             mean_y, hi_pct, (unsigned long)cur_us, (unsigned long)snapped_us);
+    ESP_LOGI(TAG, "Auto-evaluated optimum exposure (MAN): meanY=%.1f hi=%.1f%% cur=%luus -> opt=%luus (ISO=%u MAN)",
+             mean_y, hi_pct, (unsigned long)cur_us, (unsigned long)snapped_us, (unsigned)s_st.iso);
+}
+
+static void evaluate_frame_iso_optimum(const uint16_t *fb, uint16_t w, uint16_t h)
+{
+    float mean_y = 120.0f, hi_pct = 0.0f;
+    measure_frame_luma(fb, w, h, &mean_y, &hi_pct);
+
+    uint16_t cur_iso = s_st.iso ? s_st.iso : 100;
+    if (s_i2c_lock) {
+        xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+        if (s_ov_i2c) cur_iso = ov_read_iso_locked();
+        xSemaphoreGive(s_i2c_lock);
+    }
+
+    /* Evaluate optimal ISO targeting balanced mid-tone luminance (~118) with exposure fixed */
+    float corr = 118.0f / (mean_y > 16.0f ? mean_y : 16.0f);
+    if (hi_pct > 5.0f) corr *= 0.72f;
+    else if (hi_pct > 2.5f) corr *= 0.85f;
+    if (corr < 0.45f) corr = 0.45f;
+    if (corr > 2.20f) corr = 2.20f;
+
+    int opt_iso = (int)((float)cur_iso * corr + 0.5f);
+    if (opt_iso < 100) opt_iso = 100;
+    if (opt_iso > 3200) opt_iso = 3200;
+
+    s_iso_idx = find_nearest_iso_idx((uint16_t)opt_iso);
+    uint16_t snapped_iso = k_iso_steps[s_iso_idx];
+    /* Take optimized ISO and lock it as manually set (iso_manual = true, exposure untouched) */
+    ov_apply_iso(true, s_iso_idx);
+    s_st.iso_evaluating = false;
+    ESP_LOGI(TAG, "Auto-evaluated optimum ISO (MAN): meanY=%.1f hi=%.1f%% cur=%u -> opt=%u (exp=%luus MAN)",
+             mean_y, hi_pct, (unsigned)cur_iso, (unsigned)snapped_iso, (unsigned long)s_st.exposure_us);
 }
 
 static esp_err_t init_hw_jpeg(void)
@@ -719,24 +888,55 @@ static void cam_capture_task(void *arg)
     int64_t fps_t0 = esp_timer_get_time();
     uint32_t fps_frames = 0;
 
-    /* Auto-optimize exposure at startup once OV2710 AEC/AGC warms up (~12 frames) */
-    ov_enable_auto_aec();
+    /* Auto-optimize both exposure & ISO at startup once OV2710 AEC/AGC warms up (~12 frames),
+     * then lock both as manually set so manual exposure & ISO edits never affect each other. */
+    ov_enable_auto_both();
     s_st.exp_evaluating = true;
-    int auto_eval_settle = 12;
+    s_st.iso_evaluating = true;
+    int exp_eval_settle = 12;
+    int iso_eval_settle = 0;
+    bool startup_eval_both = true;
 
     while (1) {
         /* Handle queued hardware exposure & ISO updates cleanly from the camera task */
-        if (s_iso_apply_req) {
+        if (s_iso_auto_eval_req) {
+            s_iso_auto_eval_req = false;
             s_iso_apply_req = false;
+            startup_eval_both = false;
+            if (exp_eval_settle > 0) {
+                exp_eval_settle = 0;
+                s_st.exp_evaluating = false;
+            }
+            ov_enable_auto_agc_only();
+            iso_eval_settle = 8; /* Let sensor AGC converge over ~8 frames with exposure fixed */
+        } else if (s_iso_apply_req) {
+            s_iso_apply_req = false;
+            if (startup_eval_both) {
+                startup_eval_both = false;
+                exp_eval_settle = 0;
+                s_st.exp_evaluating = false;
+            }
+            iso_eval_settle = 0;
+            s_st.iso_evaluating = false;
             ov_apply_iso(s_iso_target_manual, s_iso_idx);
         }
         if (s_exp_auto_eval_req) {
             s_exp_auto_eval_req = false;
-            ov_enable_auto_aec();
-            auto_eval_settle = 8; /* Let sensor AEC/AGC converge over ~8 frames */
+            s_exp_apply_req = false;
+            startup_eval_both = false;
+            if (iso_eval_settle > 0) {
+                iso_eval_settle = 0;
+                s_st.iso_evaluating = false;
+            }
+            ov_enable_auto_aec_only();
+            exp_eval_settle = 8; /* Let sensor AEC converge over ~8 frames with ISO fixed */
         } else if (s_exp_apply_req) {
             s_exp_apply_req = false;
-            auto_eval_settle = 0;
+            if (startup_eval_both) {
+                startup_eval_both = false;
+                s_st.iso_evaluating = false;
+            }
+            exp_eval_settle = 0;
             s_st.exp_evaluating = false;
             ov_apply_manual_exposure(s_exp_target_us);
         }
@@ -756,10 +956,18 @@ static void cam_capture_task(void *arg)
                               s_st.zoom, s_st.sr_mode, s_st.hflip, s_st.vflip);
             s_raw_seq++;
             s_st.frame_count++;
-            if (auto_eval_settle > 0) {
-                auto_eval_settle--;
-                if (auto_eval_settle == 0) {
-                    evaluate_frame_exposure_optimum(s_raw_frame, MAIX_CAM_W, MAIX_CAM_H);
+            if (exp_eval_settle > 0) {
+                exp_eval_settle--;
+                if (exp_eval_settle == 0) {
+                    bool do_both = startup_eval_both;
+                    startup_eval_both = false;
+                    evaluate_frame_exposure_optimum(s_raw_frame, MAIX_CAM_W, MAIX_CAM_H, do_both);
+                }
+            }
+            if (iso_eval_settle > 0) {
+                iso_eval_settle--;
+                if (iso_eval_settle == 0) {
+                    evaluate_frame_iso_optimum(s_raw_frame, MAIX_CAM_W, MAIX_CAM_H);
                 }
             }
             xSemaphoreGive(s_frame_lock);
@@ -796,6 +1004,10 @@ esp_err_t maix_cam_init(void)
     s_st.hflip = cfg->hflip;
     s_st.vflip = cfg->vflip;
 
+    maix_filter_init();
+    s_st.filter = maix_filter_first_active();
+    s_st.xor_contrast = (s_st.filter == MAIX_FLT_XOR_CONTRAST);
+
     init_hw_jpeg();
     xTaskCreatePinnedToCore(cam_capture_task, "maix_cam", 6144, NULL, 6, NULL, 0);
     return ESP_OK;
@@ -803,7 +1015,10 @@ esp_err_t maix_cam_init(void)
 
 void maix_cam_get_status(maix_cam_status_t *out)
 {
-    if (out) *out = s_st;
+    if (!out) return;
+    *out = s_st;
+    out->filter = maix_filter_first_active();
+    out->xor_contrast = (out->filter == MAIX_FLT_XOR_CONTRAST);
 }
 
 /* Exact symmetric exponential zoom steps from 1.00x to 20.00x (ratio 20^(1/19) ~= 1.1708 per step) */
@@ -863,6 +1078,7 @@ void maix_cam_exposure_step(int delta)
     s_st.exposure_us = s_exp_target_us;
     s_st.exp_manual = true;
     s_st.exp_evaluating = false;
+    s_exp_auto_eval_req = false;
     s_exp_apply_req = true;
 }
 
@@ -872,7 +1088,7 @@ void maix_cam_exposure_auto_eval(void)
         /* Fallback when running synthetic pattern without sensor */
         s_exp_idx = 12;
         s_st.exposure_us = k_exp_steps_us[s_exp_idx];
-        s_st.exp_manual = false;
+        s_st.exp_manual = true;
         s_st.exp_evaluating = false;
         return;
     }
@@ -903,46 +1119,61 @@ void maix_cam_format_exposure(uint32_t us, char *out, size_t out_cap)
 void maix_cam_iso_step(int delta)
 {
     if (delta == 0) return;
+    /* Sync index from current hardware ISO on first manual step */
+    if (!s_st.iso_manual && s_i2c_lock && s_ov_i2c) {
+        xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+        uint16_t cur = ov_read_iso_locked();
+        xSemaphoreGive(s_i2c_lock);
+        s_iso_idx = find_nearest_iso_idx(cur);
+    }
+    if (s_iso_idx < 1) s_iso_idx = 1;
     int nxt = s_iso_idx + (delta > 0 ? 1 : -1);
-    if (nxt < 0) nxt = 0;
+    if (nxt < 1) nxt = 1;
     if (nxt >= k_iso_step_count) nxt = k_iso_step_count - 1;
     s_iso_idx = nxt;
-    s_iso_target_manual = (s_iso_idx > 0);
+    s_iso_target_manual = true;
     s_iso_target_val = k_iso_steps[s_iso_idx];
-    s_st.iso_manual = s_iso_target_manual;
-    if (s_iso_target_manual) s_st.iso = s_iso_target_val;
+    s_st.iso_manual = true;
+    s_st.iso = s_iso_target_val;
+    s_st.iso_evaluating = false;
+    s_iso_auto_eval_req = false;
     s_iso_apply_req = true;
 }
 
 void maix_cam_set_iso(uint16_t iso)
 {
     if (iso == 0) {
-        s_iso_idx = 0;
-        s_iso_target_manual = false;
-        s_iso_target_val = 0;
-        s_st.iso_manual = false;
-        s_iso_apply_req = true;
+        maix_cam_iso_auto_eval();
         return;
     }
-    int best = 1;
-    int best_d = abs((int)iso - (int)k_iso_steps[1]);
-    for (int i = 2; i < k_iso_step_count; i++) {
-        int d = abs((int)iso - (int)k_iso_steps[i]);
-        if (d < best_d) {
-            best_d = d;
-            best = i;
-        }
-    }
+    int best = find_nearest_iso_idx(iso);
     s_iso_idx = best;
     s_iso_target_manual = true;
     s_iso_target_val = k_iso_steps[best];
     s_st.iso_manual = true;
     s_st.iso = s_iso_target_val;
+    s_st.iso_evaluating = false;
+    s_iso_auto_eval_req = false;
     s_iso_apply_req = true;
+}
+
+void maix_cam_iso_auto_eval(void)
+{
+    if (!s_st.initialized) {
+        /* Fallback when running synthetic pattern without sensor */
+        s_iso_idx = 1;
+        s_st.iso = k_iso_steps[s_iso_idx];
+        s_st.iso_manual = true;
+        s_st.iso_evaluating = false;
+        return;
+    }
+    s_st.iso_evaluating = true;
+    s_iso_auto_eval_req = true;
 }
 
 uint16_t maix_cam_get_iso(void) { return s_st.iso ? s_st.iso : 100; }
 bool maix_cam_is_iso_manual(void) { return s_st.iso_manual; }
+bool maix_cam_is_iso_evaluating(void) { return s_st.iso_evaluating; }
 
 void maix_cam_format_iso(uint16_t iso, bool manual, char *out, size_t out_cap)
 {
@@ -971,8 +1202,53 @@ const char *maix_cam_sr_mode_name(maix_cam_sr_mode_t mode)
     }
 }
 
-void maix_cam_set_xor_contrast(bool enable) { s_st.xor_contrast = enable; }
-bool maix_cam_get_xor_contrast(void) { return s_st.xor_contrast; }
+void maix_cam_set_xor_contrast(bool enable)
+{
+    maix_filter_pipeline_t pipe;
+    maix_filter_get_active_pipeline(&pipe);
+    pipe.cfg[MAIX_FLT_XOR_CONTRAST].enabled = enable;
+    maix_filter_set_active_pipeline(&pipe, true);
+    s_st.filter = maix_filter_first_active();
+    s_st.xor_contrast = enable;
+}
+
+bool maix_cam_get_xor_contrast(void)
+{
+    maix_filter_pipeline_t pipe;
+    maix_filter_get_active_pipeline(&pipe);
+    return pipe.cfg[MAIX_FLT_XOR_CONTRAST].enabled;
+}
+
+void maix_cam_set_filter(maix_filter_id_t flt)
+{
+    if ((unsigned)flt >= MAIX_FLT_COUNT) flt = MAIX_FLT_NONE;
+    if (flt == MAIX_FLT_NONE) {
+        maix_filter_reset_all(true);
+    } else {
+        maix_filter_pipeline_t pipe;
+        maix_filter_get_active_pipeline(&pipe);
+        for (int i = 1; i < MAIX_FLT_COUNT; i++) pipe.cfg[i].enabled = false;
+        pipe.cfg[flt].enabled = true;
+        maix_filter_set_active_pipeline(&pipe, true);
+    }
+    s_st.filter = flt;
+    s_st.xor_contrast = (flt == MAIX_FLT_XOR_CONTRAST);
+}
+
+maix_filter_id_t maix_cam_get_filter(void)
+{
+    s_st.filter = maix_filter_first_active();
+    return s_st.filter;
+}
+
+maix_filter_id_t maix_cam_filter_step(int delta)
+{
+    int cur = (int)maix_filter_first_active();
+    int nxt = (cur + delta) % (int)MAIX_FLT_COUNT;
+    if (nxt < 0) nxt += (int)MAIX_FLT_COUNT;
+    maix_cam_set_filter((maix_filter_id_t)nxt);
+    return s_st.filter;
+}
 
 void maix_cam_set_flip(bool hflip, bool vflip)
 {

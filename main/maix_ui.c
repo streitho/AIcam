@@ -4,12 +4,14 @@
 #include "maix_camera.h"
 #include "maix_comm.h"
 #include "maix_cv.h"
+#include "maix_filters.h"
 #include "maix_hw.h"
 #include "maix_py.h"
 #include "maix_vec3d.h"
 #include "maix_wifi.h"
 
 #include <dirent.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,8 +41,24 @@ static volatile cam_wheel_mode_t s_cam_wheel_mode = CAM_WHEEL_ZOOM;
 static int s_enc_click_cnt = 0;
 static int64_t s_enc_last_click_us = 0;
 static bool s_was_exp_eval = false;
+static bool s_was_iso_eval = false;
 static int64_t s_cam_toast_until_us = 0;
 static char s_cam_toast[48] = {0};
+
+/* Interactive CV Filters wheel state machine */
+typedef enum {
+    FLT_UI_SELECT_FILTER = 0, /* Wheel: browse filters; 1x=Turn ON & Config Params; 2x=Save/Reset Menu */
+    FLT_UI_SELECT_PARAM  = 1, /* Wheel: switch params + Active; 1x=Adjust Param; 2x=Back to Filters */
+    FLT_UI_EDIT_PARAM    = 2, /* Wheel: adjust param live; 1x=Save Param; 2x=Back to Params */
+    FLT_UI_SAVE_RESET    = 3, /* Wheel: Save / Reset All / Cancel; 1x/2x=Execute */
+} flt_ui_state_t;
+
+static volatile flt_ui_state_t s_flt_state = FLT_UI_SELECT_FILTER;
+static volatile int s_flt_cursor = (int)MAIX_FLT_XOR_CONTRAST; /* 1 .. MAIX_FLT_COUNT-1 */
+static volatile int s_flt_param_idx = 0;
+static float s_flt_param_saved_val = 0.0f;
+static volatile bool s_flt_param_dirty = false;
+static volatile int s_flt_save_cursor = 0; /* 0=Save&Keep, 1=ResetAll, 2=Cancel */
 
 /* Shared frame buffers in PSRAM */
 static uint16_t *s_work_320 = NULL; /* 320x240 RGB565 */
@@ -80,6 +98,7 @@ const char *maix_ui_app_name(maix_app_id_t app)
     switch (app) {
     case MAIX_APP_LAUNCHER:  return "Launcher";
     case MAIX_APP_CAMERA:    return "Camera";
+    case MAIX_APP_FILTERS:   return "CV Filters";
     case MAIX_APP_FACE_AI:   return "Face AI";
     case MAIX_APP_PERSON_AI: return "Person AI";
     case MAIX_APP_BLOBS:     return "Find Blobs";
@@ -164,6 +183,97 @@ static void on_launcher_item_click(lv_event_t *e)
     maix_ui_set_app(target);
 }
 
+static void handle_filter_save_reset_confirm(void)
+{
+    int choice = s_flt_save_cursor;
+    if (choice == 0) {
+        maix_filter_edit_commit();
+        int n = maix_filter_active_count();
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved Pipeline (%d ON)", n);
+        s_cam_toast_until_us = esp_timer_get_time() + 1800000LL;
+    } else if (choice == 1) {
+        maix_filter_edit_reset_all();
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "All Filters Reset!");
+        s_cam_toast_until_us = esp_timer_get_time() + 1800000LL;
+    } else {
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "Cancelled");
+        s_cam_toast_until_us = esp_timer_get_time() + 900000LL;
+    }
+    s_flt_state = FLT_UI_SELECT_FILTER;
+}
+
+static void handle_filter_single_tap(void)
+{
+    maix_filter_pipeline_t *ep = maix_filter_edit_get();
+    maix_filter_id_t fid = (maix_filter_id_t)s_flt_cursor;
+    int pcnt = maix_filter_param_count(fid);
+
+    if (s_flt_state == FLT_UI_SELECT_FILTER) {
+        /* Turn filter ON if OFF, stay on this filter, and enter parameter selection */
+        ep->cfg[fid].enabled = true;
+        s_flt_param_idx = 0;
+        s_flt_param_dirty = false;
+        s_flt_state = FLT_UI_SELECT_PARAM;
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "Params: %s", maix_filter_name(fid));
+        s_cam_toast_until_us = esp_timer_get_time() + 900000LL;
+    } else if (s_flt_state == FLT_UI_SELECT_PARAM) {
+        /* Enter live parameter value adjustment */
+        if (s_flt_param_idx >= pcnt) {
+            s_flt_param_saved_val = ep->cfg[fid].enabled ? 1.0f : 0.0f;
+        } else {
+            s_flt_param_saved_val = ep->cfg[fid].params[s_flt_param_idx];
+        }
+        s_flt_param_dirty = false;
+        s_flt_state = FLT_UI_EDIT_PARAM;
+    } else if (s_flt_state == FLT_UI_EDIT_PARAM) {
+        /* Tap saves the currently adjusted parameter */
+        if (s_flt_param_idx >= pcnt) {
+            s_flt_param_saved_val = ep->cfg[fid].enabled ? 1.0f : 0.0f;
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved Active: %s",
+                     ep->cfg[fid].enabled ? "ON" : "OFF");
+        } else {
+            const maix_filter_param_desc_t *d = maix_filter_param_desc(fid, s_flt_param_idx);
+            s_flt_param_saved_val = ep->cfg[fid].params[s_flt_param_idx];
+            char vb[16];
+            maix_filter_format_param(fid, s_flt_param_idx, s_flt_param_saved_val, vb, sizeof(vb));
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved %s=%s", d ? d->name : "Param", vb);
+        }
+        s_flt_param_dirty = false;
+        s_cam_toast_until_us = esp_timer_get_time() + 1000000LL;
+    } else if (s_flt_state == FLT_UI_SAVE_RESET) {
+        handle_filter_save_reset_confirm();
+    }
+}
+
+static void handle_filter_double_tap(void)
+{
+    maix_filter_pipeline_t *ep = maix_filter_edit_get();
+    maix_filter_id_t fid = (maix_filter_id_t)s_flt_cursor;
+    int pcnt = maix_filter_param_count(fid);
+
+    if (s_flt_state == FLT_UI_EDIT_PARAM) {
+        /* Revert unsaved value if user did not tap to save, then return to parameter selection */
+        if (s_flt_param_dirty) {
+            if (s_flt_param_idx >= pcnt) {
+                ep->cfg[fid].enabled = (s_flt_param_saved_val >= 0.5f);
+            } else {
+                ep->cfg[fid].params[s_flt_param_idx] = s_flt_param_saved_val;
+            }
+            s_flt_param_dirty = false;
+        }
+        s_flt_state = FLT_UI_SELECT_PARAM;
+    } else if (s_flt_state == FLT_UI_SELECT_PARAM) {
+        /* Double-tap from parameter selection returns to filter selection menu */
+        s_flt_state = FLT_UI_SELECT_FILTER;
+    } else if (s_flt_state == FLT_UI_SELECT_FILTER) {
+        /* Double-tap from filter selection opens Save / Reset Pipeline menu */
+        s_flt_save_cursor = 0;
+        s_flt_state = FLT_UI_SAVE_RESET;
+    } else if (s_flt_state == FLT_UI_SAVE_RESET) {
+        handle_filter_save_reset_confirm();
+    }
+}
+
 static void on_live_action_click(lv_event_t *e)
 {
     (void)e;
@@ -178,15 +288,37 @@ static void on_live_action_click(lv_event_t *e)
             if (pct == 0) snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: OFF");
             s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
         } else {
-            /* Top wheel press (GPIO 2): 1x=Snap Photo, 2x=Switch Wheel (Zoom/Exposure), 3x=Auto Optimum Exposure */
+            /* Top wheel press (GPIO 2): 1x=Snap Photo, 2x=Switch Wheel (Zoom/Exposure/ISO), 3x=Auto Optimize -> Manual */
             s_enc_click_cnt++;
             s_enc_last_click_us = esp_timer_get_time();
             if (s_enc_click_cnt >= 3) {
                 s_enc_click_cnt = 0;
-                maix_cam_exposure_auto_eval();
-                s_was_exp_eval = true;
-                snprintf(s_cam_toast, sizeof(s_cam_toast), "Auto Exposure Eval...");
+                if (s_cam_wheel_mode == CAM_WHEEL_ISO) {
+                    maix_cam_iso_auto_eval();
+                    s_was_iso_eval = true;
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Auto ISO Eval...");
+                } else {
+                    maix_cam_exposure_auto_eval();
+                    s_was_exp_eval = true;
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Auto Exposure Eval...");
+                }
                 s_cam_toast_until_us = esp_timer_get_time() + 1800000LL;
+            }
+        }
+    } else if (app == MAIX_APP_FILTERS) {
+        if (act_indev && act_indev == s_indev_btn) {
+            /* Top side button (GPIO 3): cycle Flash LED */
+            int pct = maix_hw_cycle_led_pct();
+            if (pct == 0) snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: OFF");
+            else snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: %d%%", pct);
+            s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+        } else {
+            /* Top wheel press (GPIO 2): 1x=Select/Edit/Save Param, 2x=Back / Save-Reset Pipeline */
+            s_enc_click_cnt++;
+            s_enc_last_click_us = esp_timer_get_time();
+            if (s_enc_click_cnt >= 2) {
+                s_enc_click_cnt = 0;
+                handle_filter_double_tap();
             }
         }
     } else if (app == MAIX_APP_BLOBS) {
@@ -236,11 +368,10 @@ static void on_live_key(lv_event_t *e)
     if (s_cur_app == MAIX_APP_CAMERA) {
         if (act_indev && act_indev == s_indev_btn) {
             if (key == LV_KEY_LEFT) {
-                /* Middle side button (GPIO 4): toggle neighbor-pixel XOR contrast */
-                bool nx = !maix_cam_get_xor_contrast();
-                maix_cam_set_xor_contrast(nx);
-                snprintf(s_cam_toast, sizeof(s_cam_toast), "XOR Contrast: %s", nx ? "ON" : "OFF");
-                s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+                /* Middle side button (GPIO 4): cycle all MaixCAM2 / K230 live filters */
+                maix_filter_id_t nf = maix_cam_filter_step(+1);
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Filter: %s", maix_filter_name(nf));
+                s_cam_toast_until_us = esp_timer_get_time() + 1400000LL;
             } else if (key == LV_KEY_RIGHT) {
                 /* Lower side button (GPIO 5): cycle 2-step AI resolution enhancement on zoom (OFF -> FAST -> HQ) */
                 maix_cam_sr_mode_t m = (maix_cam_sr_mode_t)((maix_cam_get_sr_mode() + 1) % MAIX_CAM_SR_COUNT);
@@ -263,6 +394,61 @@ static void on_live_key(lv_event_t *e)
             } else {
                 if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_zoom_step(+1);
                 else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_zoom_step(-1);
+            }
+        }
+    } else if (s_cur_app == MAIX_APP_FILTERS) {
+        maix_filter_pipeline_t *ep = maix_filter_edit_get();
+        if (act_indev && act_indev == s_indev_btn) {
+            if (key == LV_KEY_LEFT) {
+                /* Middle side button (GPIO 4): quick toggle current filter ON/OFF */
+                maix_filter_id_t fid = (maix_filter_id_t)s_flt_cursor;
+                ep->cfg[fid].enabled = !ep->cfg[fid].enabled;
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "%s: %s",
+                         maix_filter_name(fid), ep->cfg[fid].enabled ? "ON" : "OFF");
+                s_cam_toast_until_us = esp_timer_get_time() + 1100000LL;
+            } else if (key == LV_KEY_RIGHT) {
+                /* Lower side button (GPIO 5): snap filtered photo */
+                char path[96] = {0};
+                if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved filtered photo!");
+                } else {
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Snap failed");
+                }
+                s_cam_toast_until_us = esp_timer_get_time() + 1300000LL;
+            }
+        } else {
+            int dir = 0;
+            if (key == LV_KEY_RIGHT || key == LV_KEY_UP) dir = +1;
+            else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) dir = -1;
+            if (dir != 0) {
+                if (s_flt_state == FLT_UI_SELECT_FILTER) {
+                    int n = (int)MAIX_FLT_COUNT - 1;
+                    int idx = (s_flt_cursor - 1 + dir + n) % n;
+                    s_flt_cursor = idx + 1;
+                } else if (s_flt_state == FLT_UI_SELECT_PARAM) {
+                    maix_filter_id_t fid = (maix_filter_id_t)s_flt_cursor;
+                    int total = maix_filter_param_count(fid) + 1; /* +1 for Active ON/OFF */
+                    s_flt_param_idx = (s_flt_param_idx + dir + total) % total;
+                } else if (s_flt_state == FLT_UI_EDIT_PARAM) {
+                    maix_filter_id_t fid = (maix_filter_id_t)s_flt_cursor;
+                    int pcnt = maix_filter_param_count(fid);
+                    if (s_flt_param_idx >= pcnt) {
+                        ep->cfg[fid].enabled = !ep->cfg[fid].enabled;
+                        s_flt_param_dirty = ((ep->cfg[fid].enabled ? 1.0f : 0.0f) != s_flt_param_saved_val);
+                    } else {
+                        const maix_filter_param_desc_t *d = maix_filter_param_desc(fid, s_flt_param_idx);
+                        if (d) {
+                            float v = ep->cfg[fid].params[s_flt_param_idx] + (float)dir * d->step;
+                            if (v < d->min_val) v = d->min_val;
+                            if (v > d->max_val) v = d->max_val;
+                            if (d->is_int || d->is_bool) v = floorf(v + 0.5f);
+                            ep->cfg[fid].params[s_flt_param_idx] = v;
+                            s_flt_param_dirty = (fabsf(v - s_flt_param_saved_val) > 1e-4f);
+                        }
+                    }
+                } else if (s_flt_state == FLT_UI_SAVE_RESET) {
+                    s_flt_save_cursor = (s_flt_save_cursor + dir + 3) % 3;
+                }
             }
         }
     } else if (s_cur_app == MAIX_APP_BLOBS) {
@@ -489,6 +675,7 @@ static void build_launcher_screen(void)
     typedef struct { const char *title; const char *sub; maix_app_id_t id; uint32_t col; } item_t;
     static const item_t items[] = {
         {"Camera & Rec",  "Photo / Zoom / MJPEG",   MAIX_APP_CAMERA,    0x1B3A4B},
+        {"CV Filters",    "27 Maix2 / K230 Filters",MAIX_APP_FILTERS,   0x3D2645},
         {"Face AI",       "ESP-DL + 5 Keypoints",   MAIX_APP_FACE_AI,   0x1D4D4F},
         {"Person AI",     "ESP-DL Pedestrian Det",  MAIX_APP_PERSON_AI, 0x2D3A6E},
         {"Find Blobs",    "CIE-LAB Color Tracker",  MAIX_APP_BLOBS,     0x4A2545},
@@ -680,6 +867,16 @@ static void apply_screen_switch_locked(maix_app_id_t target)
         lv_screen_load(s_scr_info);
         clear_and_repopulate_group(s_scr_info);
     } else {
+        if (target == MAIX_APP_FILTERS) {
+            maix_filter_edit_begin();
+            s_flt_state = FLT_UI_SELECT_FILTER;
+            s_flt_param_idx = 0;
+            s_flt_param_dirty = false;
+            s_flt_save_cursor = 0;
+            maix_filter_id_t first = maix_filter_first_active();
+            if (first != MAIX_FLT_NONE) s_flt_cursor = (int)first;
+            else if (s_flt_cursor < 1 || s_flt_cursor >= MAIX_FLT_COUNT) s_flt_cursor = (int)MAIX_FLT_XOR_CONTRAST;
+        }
         lv_screen_load(s_scr_live);
         lv_group_remove_all_objs(s_grp);
         lv_group_add_obj(s_grp, s_btn_live_act);
@@ -729,11 +926,24 @@ static void ui_timer_cb(lv_timer_t *t)
         }
     }
 
+    /* Resolve single tap on top rotary wheel in CV Filters (300ms window; double-tap fires immediately) */
+    if (s_cur_app == MAIX_APP_FILTERS && s_enc_click_cnt == 1 &&
+        (esp_timer_get_time() - s_enc_last_click_us) >= 300000LL) {
+        s_enc_click_cnt = 0;
+        handle_filter_single_tap();
+    }
+
     if (s_was_exp_eval && !maix_cam_is_exposure_evaluating()) {
         s_was_exp_eval = false;
         char eb[16];
         maix_cam_format_exposure(maix_cam_get_exposure_us(), eb, sizeof(eb));
-        snprintf(s_cam_toast, sizeof(s_cam_toast), "Optimum Exp: %s", eb);
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "Opt Exp: %s (MAN)", eb);
+        s_cam_toast_until_us = esp_timer_get_time() + 1600000LL;
+    }
+    if (s_was_iso_eval && !maix_cam_is_iso_evaluating()) {
+        s_was_iso_eval = false;
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "Opt ISO: %u (MAN)",
+                 (unsigned)maix_cam_get_iso());
         s_cam_toast_until_us = esp_timer_get_time() + 1600000LL;
     }
 
@@ -832,9 +1042,7 @@ static void vision_worker_task(void *arg)
         if (app == MAIX_APP_LAUNCHER || app == MAIX_APP_PY_APPS || app == MAIX_APP_BLE || app == MAIX_APP_WEB_INFO) {
             /* Stream smoothly (~20fps) when WLAN Hotspot is ON, or low-rate (~5fps) when OFF */
             if (maix_cam_read_rgb565(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 100)) {
-                if (maix_cam_get_xor_contrast()) {
-                    maix_cv_apply_xor_contrast(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
-                }
+                maix_filter_apply_active_pipeline(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
                 maix_cam_publish_display_frame(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
             }
             vTaskDelay(pdMS_TO_TICKS(maix_wifi_is_ap_enabled() ? 35 : 180));
@@ -875,6 +1083,11 @@ static void vision_worker_task(void *arg)
         /* Grab live 320x240 camera frame */
         maix_cam_read_rgb565(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 100);
 
+        /* Apply saved global filter pipeline for ALL modules (Camera & Rec, AI, Blobs, QR, Line, 3D) */
+        if (app != MAIX_APP_FILTERS) {
+            maix_filter_apply_active_pipeline(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
+        }
+
         int64_t now = esp_timer_get_time();
         if (now > t_last) {
             float inst = 1000000.0f / (float)(now - t_last);
@@ -883,9 +1096,6 @@ static void vision_worker_task(void *arg)
         t_last = now;
 
         if (app == MAIX_APP_CAMERA) {
-            if (maix_cam_get_xor_contrast()) {
-                maix_cv_apply_xor_contrast(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
-            }
             if (maix_cam_is_recording()) {
                 maix_draw_circle(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 56, 18, 6, MAIX_COL_RED, -1);
                 maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 68, 14, "REC", MAIX_COL_RED, 1);
@@ -895,34 +1105,168 @@ static void vision_worker_task(void *arg)
             } else {
                 int lpct = maix_hw_get_led_pct();
                 float z = maix_cam_get_zoom();
-                char zbuf[12], ebuf[16], ibuf[12];
+                char zbuf[12], ebuf[16], ibuf[12], fbuf[12];
                 snprintf(zbuf, sizeof(zbuf), z >= 10.0f ? "%.1fx" : "%.2fx", z);
                 if (maix_cam_is_exposure_evaluating()) {
                     snprintf(ebuf, sizeof(ebuf), "EVAL");
                 } else {
                     maix_cam_format_exposure(maix_cam_get_exposure_us(), ebuf, sizeof(ebuf));
                 }
-                if (maix_cam_is_iso_manual()) {
+                if (maix_cam_is_iso_evaluating()) {
+                    snprintf(ibuf, sizeof(ibuf), "I:EV");
+                } else if (maix_cam_is_iso_manual()) {
                     snprintf(ibuf, sizeof(ibuf), "I:%u", (unsigned)maix_cam_get_iso());
                 } else {
                     snprintf(ibuf, sizeof(ibuf), "I:A");
                 }
+                int fcnt = maix_filter_active_count();
+                if (fcnt == 1) {
+                    snprintf(fbuf, sizeof(fbuf), "%s ", maix_filter_short_name(maix_filter_first_active()));
+                } else if (fcnt > 1) {
+                    snprintf(fbuf, sizeof(fbuf), "F:%d ", fcnt);
+                } else {
+                    fbuf[0] = '\0';
+                }
                 if (s_cam_wheel_mode == CAM_WHEEL_EXP) {
                     snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
                              "%s [%s] %s %sL:%d%%",
-                             zbuf, ebuf, ibuf,
-                             maix_cam_get_xor_contrast() ? "X " : "", lpct);
+                             zbuf, ebuf, ibuf, fbuf, lpct);
                 } else if (s_cam_wheel_mode == CAM_WHEEL_ISO) {
                     snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
                              "%s %s [%s] %sL:%d%%",
-                             zbuf, ebuf, ibuf,
-                             maix_cam_get_xor_contrast() ? "X " : "", lpct);
+                             zbuf, ebuf, ibuf, fbuf, lpct);
                 } else {
                     snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
                              "[%s] %s %s %sL:%d%%",
-                             zbuf, ebuf, ibuf,
-                             maix_cam_get_xor_contrast() ? "X " : "", lpct);
+                             zbuf, ebuf, ibuf, fbuf, lpct);
                 }
+            }
+        } else if (app == MAIX_APP_FILTERS) {
+            maix_filter_pipeline_t *ep = maix_filter_edit_get();
+            maix_filter_id_t fid = (maix_filter_id_t)s_flt_cursor;
+            flt_ui_state_t st = s_flt_state;
+            int pcnt = maix_filter_param_count(fid);
+            int on_cnt = maix_filter_edit_enabled_count();
+
+            /* Run working pipeline; in Filter Selection also preview highlighted filter if currently OFF */
+            maix_filter_pipeline_apply(ep, s_work_320, MAIX_CAM_W, MAIX_CAM_H);
+            if (st == FLT_UI_SELECT_FILTER && !ep->cfg[fid].enabled) {
+                maix_filter_apply_one_cfg(fid, &ep->cfg[fid], s_work_320, MAIX_CAM_W, MAIX_CAM_H);
+            }
+
+            /* Draw clean interactive overlay inside visible 240x240 LCD crop (x=40..280) */
+            const uint16_t bg_card = MAIX_RGB565(10, 16, 30);
+            const uint16_t bg_hi   = MAIX_RGB565(18, 72, 92);
+            if (st == FLT_UI_SELECT_FILTER) {
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 42, 212, 236, 24, bg_card);
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 42, 212, 236, 24,
+                               ep->cfg[fid].enabled ? MAIX_COL_GREEN : MAIX_COL_CYAN, 1);
+                char bar[42];
+                snprintf(bar, sizeof(bar), "P:%d | 1x:Cfg/ON 2x:Save/Rst", on_cnt);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 48, 220, bar, MAIX_COL_WHITE, 1);
+            } else if (st == FLT_UI_SELECT_PARAM) {
+                int total_rows = pcnt + 1;
+                int box_h = 26 + total_rows * 14;
+                int y0 = 236 - box_h;
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 42, y0, 236, box_h, bg_card);
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 42, y0, 236, box_h, MAIX_COL_CYAN, 1);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 48, y0 + 5,
+                                 "PARAMS (1x:Edit 2x:Filters)", MAIX_COL_CYAN, 1);
+                for (int r = 0; r < total_rows; r++) {
+                    int ry = y0 + 18 + r * 14;
+                    bool sel = (r == s_flt_param_idx);
+                    if (sel) {
+                        maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 45, ry - 2, 230, 13, bg_hi);
+                    }
+                    char line[40];
+                    if (r < pcnt) {
+                        const maix_filter_param_desc_t *d = maix_filter_param_desc(fid, r);
+                        char vb[16];
+                        maix_filter_format_param(fid, r, ep->cfg[fid].params[r], vb, sizeof(vb));
+                        snprintf(line, sizeof(line), "%c %-10s : %s", sel ? '>' : ' ', d ? d->name : "Param", vb);
+                    } else {
+                        snprintf(line, sizeof(line), "%c Active     : %s", sel ? '>' : ' ',
+                                 ep->cfg[fid].enabled ? "ON" : "OFF");
+                    }
+                    maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 48, ry + 1, line,
+                                     sel ? MAIX_COL_YELLOW : MAIX_COL_WHITE, 1);
+                }
+            } else if (st == FLT_UI_EDIT_PARAM) {
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 42, 166, 236, 70, bg_card);
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 42, 166, 236, 70,
+                               s_flt_param_dirty ? MAIX_COL_YELLOW : MAIX_COL_GREEN, 1);
+                char hdr[40], vb[16];
+                float ratio = 0.0f;
+                if (s_flt_param_idx >= pcnt) {
+                    snprintf(vb, sizeof(vb), "%s", ep->cfg[fid].enabled ? "ON" : "OFF");
+                    snprintf(hdr, sizeof(hdr), "Active: %s%s", vb, s_flt_param_dirty ? "*" : "");
+                    ratio = ep->cfg[fid].enabled ? 1.0f : 0.0f;
+                } else {
+                    const maix_filter_param_desc_t *d = maix_filter_param_desc(fid, s_flt_param_idx);
+                    float v = ep->cfg[fid].params[s_flt_param_idx];
+                    maix_filter_format_param(fid, s_flt_param_idx, v, vb, sizeof(vb));
+                    snprintf(hdr, sizeof(hdr), "%s: %s%s", d ? d->name : "Val", vb, s_flt_param_dirty ? "*" : "");
+                    if (d && d->max_val > d->min_val) {
+                        ratio = (v - d->min_val) / (d->max_val - d->min_val);
+                    }
+                }
+                if (ratio < 0.0f) ratio = 0.0f;
+                if (ratio > 1.0f) ratio = 1.0f;
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 50, 174, hdr,
+                                 s_flt_param_dirty ? MAIX_COL_YELLOW : MAIX_COL_GREEN, 1);
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 50, 192, 220, 14, MAIX_COL_WHITE, 1);
+                int fw = (int)(ratio * 216.0f + 0.5f);
+                if (fw > 0) {
+                    maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 52, 194, fw, 10,
+                                          s_flt_param_dirty ? MAIX_COL_ORANGE : MAIX_COL_GREEN);
+                }
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 50, 218,
+                                 "1x:Save Param   2x:Params", MAIX_COL_WHITE, 1);
+            } else if (st == FLT_UI_SAVE_RESET) {
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 46, 70, 228, 110, bg_card);
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 46, 70, 228, 110, MAIX_COL_CYAN, 2);
+                char ttl[40];
+                snprintf(ttl, sizeof(ttl), "PIPELINE (%d ACTIVE)", on_cnt);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 56, 80, ttl, MAIX_COL_CYAN, 1);
+                static const char *k_opts[3] = {
+                    "SAVE & KEEP PIPELINE",
+                    "RESET ALL FILTERS",
+                    "CANCEL (KEEP EDITING)",
+                };
+                static const uint16_t k_ocol[3] = {MAIX_COL_GREEN, MAIX_COL_RED, MAIX_COL_YELLOW};
+                for (int i = 0; i < 3; i++) {
+                    int ry = 100 + i * 20;
+                    bool sel = (i == s_flt_save_cursor);
+                    if (sel) {
+                        maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 52, ry - 3, 216, 16, bg_hi);
+                    }
+                    char row[36];
+                    snprintf(row, sizeof(row), "%c %s", sel ? '>' : ' ', k_opts[i]);
+                    maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 56, ry + 1, row,
+                                     sel ? k_ocol[i] : MAIX_COL_WHITE, 1);
+                }
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 56, 164,
+                                 "Wheel:Pick  1x:Confirm", MAIX_COL_WHITE, 1);
+            }
+
+            if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
+            } else if (st == FLT_UI_SELECT_FILTER) {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                         "%d/%d [%s] %s",
+                         (int)fid, (int)MAIX_FLT_COUNT - 1,
+                         ep->cfg[fid].enabled ? "ON" : "OFF",
+                         maix_filter_name(fid));
+            } else if (st == FLT_UI_SELECT_PARAM) {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                         "CFG: %s [%s]", maix_filter_name(fid),
+                         ep->cfg[fid].enabled ? "ON" : "OFF");
+            } else if (st == FLT_UI_EDIT_PARAM) {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                         "EDIT: %s (%.0ffps)", maix_filter_short_name(fid), app_fps);
+            } else {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                         "PIPELINE: %d ON | 1x=OK", on_cnt);
             }
         } else if (app == MAIX_APP_FACE_AI) {
             maix_ai_det_t dets[8];

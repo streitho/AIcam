@@ -2,6 +2,7 @@
 #include "maix_ble.h"
 #include "maix_camera.h"
 #include "maix_comm.h"
+#include "maix_filters.h"
 #include "maix_hw.h"
 #include "maix_py.h"
 #include "maix_ui.h"
@@ -154,6 +155,7 @@ static const char k_index_html[] =
 "<img id='stream' class='vid' alt='Live Camera Stream'>"
 "<div class='row'>"
 "<button onclick=\"setApp('camera')\">Camera</button>"
+"<button onclick=\"setApp('filters')\">Filters</button>"
 "<button onclick=\"setApp('face')\">Face AI</button>"
 "<button onclick=\"setApp('person')\">Person AI</button>"
 "<button onclick=\"setApp('blobs')\">Blobs</button>"
@@ -170,10 +172,39 @@ static const char k_index_html[] =
 "<button onclick='recToggle()'>Rec Toggle</button>"
 "<button onclick='ledToggle()'>Fill LED</button>"
 "<select id='isoSel' onchange='setIso(this.value)'>"
-"<option value='auto'>ISO Auto</option><option value='100'>ISO 100</option>"
+"<option value='auto'>ISO Auto-Opt</option><option value='100'>ISO 100</option>"
 "<option value='200'>ISO 200</option><option value='400'>ISO 400</option>"
 "<option value='800'>ISO 800</option><option value='1600'>ISO 1600</option>"
 "<option value='3200'>ISO 3200</option></select>"
+"<select id='fltSel' onchange='setFilter(this.value)'>"
+"<option value='none'>Filter: OFF</option>"
+"<option value='xor'>XOR Contrast</option>"
+"<option value='gaussian'>Gaussian Blur</option>"
+"<option value='mean'>Mean / Box</option>"
+"<option value='median'>Median</option>"
+"<option value='mode'>Mode</option>"
+"<option value='midpoint'>Midpoint</option>"
+"<option value='bilateral'>Bilateral</option>"
+"<option value='laplacian'>Laplacian</option>"
+"<option value='sharpen'>Sharpen</option>"
+"<option value='erode'>Erode</option>"
+"<option value='dilate'>Dilate</option>"
+"<option value='open'>Morph Open</option>"
+"<option value='close'>Morph Close</option>"
+"<option value='histeq'>HistEq</option>"
+"<option value='clahe'>CLAHE</option>"
+"<option value='gamma'>Gamma Corr</option>"
+"<option value='negate'>Negate/Invert</option>"
+"<option value='binary'>Binary (Otsu)</option>"
+"<option value='cartoon'>Cartoon</option>"
+"<option value='canny'>Canny Edge</option>"
+"<option value='grayscale'>Grayscale</option>"
+"<option value='rainbow'>Rainbow</option>"
+"<option value='chrominvar'>ChromInvar</option>"
+"<option value='illuminvar'>IllumInvar</option>"
+"<option value='lens_corr'>Lens Corr</option>"
+"<option value='linpolar'>LinPolar</option>"
+"<option value='logpolar'>LogPolar</option></select>"
 "<a id='dl' href='/snapshot.jpg' target='_blank' style='color:#38bdf8;font-size:12px'>Open JPG</a>"
 "</div>"
 "<div class='row'>"
@@ -218,8 +249,9 @@ static const char k_index_html[] =
 "async function api(u,m='GET',b=null){const r=await fetch(u,{method:m,body:b});return r.text();}"
 "async function refresh(){try{"
 "const s=JSON.parse(await api('/api/status'));"
-"$('hud').textContent=`App:${s.app} | ${s.fps.toFixed(1)}fps | ISO:${s.iso_manual?s.iso:'AUTO('+s.iso+')'} | Bat:${s.bat_mv}mV | PSRAM:${Math.round(s.psram/1024)}KB | IP:${s.ip} | LED:${s.led?'ON':'OFF'}`;"
+"$('hud').textContent=`App:${s.app} | ${s.fps.toFixed(1)}fps | Flt:${s.filter_name} | ISO:${s.iso_manual?s.iso:'AUTO('+s.iso+')'} | Bat:${s.bat_mv}mV | PSRAM:${Math.round(s.psram/1024)}KB | IP:${s.ip} | LED:${s.led?'ON':'OFF'}`;"
 "const isel=$('isoSel');if(isel&&document.activeElement!==isel)isel.value=s.iso_manual?String(s.iso):'auto';"
+"const fsel=$('fltSel');if(fsel&&document.activeElement!==fsel&&s.filter)fsel.value=s.filter;"
 "const c=await api('/api/console');if(c&&c!==$('con').textContent){$('con').textContent=c;$('con').scrollTop=$('con').scrollHeight;}"
 "}catch(e){}}"
 "async function refreshFiles(){try{"
@@ -235,6 +267,7 @@ static const char k_index_html[] =
 "async function recToggle(){alert(await api('/api/record','POST',''));}"
 "async function ledToggle(){await api('/api/led','POST','toggle');}"
 "async function setIso(v){await api('/api/iso','POST',v);refresh();}"
+"async function setFilter(v){await api('/api/filter','POST',v);refresh();}"
 "async function wifiConnect(){const j=JSON.stringify({ssid:$('ssid').value,pass:$('pass').value});alert(await api('/api/wifi/connect','POST',j));}"
 "async function refreshBle(){try{const b=JSON.parse(await api('/api/ble/status'));"
 "let tags=[];if(b.has_pacs||b.has_ascs)tags.push('LEA');if(b.has_vcs)tags.push('VCS');if(b.battery_pct>=0)tags.push('Bat:'+b.battery_pct+'%');if(b.vcs_volume>=0)tags.push('Vol:'+Math.round(b.vcs_volume*100/255)+'%');"
@@ -315,6 +348,17 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "iso_manual", cst.iso_manual);
     cJSON_AddStringToObject(root, "sr_mode", maix_cam_sr_mode_name(cst.sr_mode));
     cJSON_AddBoolToObject(root, "xor_contrast", cst.xor_contrast);
+    int flt_cnt = maix_filter_active_count();
+    char flt_desc[36];
+    if (flt_cnt > 1) {
+        snprintf(flt_desc, sizeof(flt_desc), "Pipeline (%d ON)", flt_cnt);
+    } else {
+        snprintf(flt_desc, sizeof(flt_desc), "%s", maix_filter_name(cst.filter));
+    }
+    cJSON_AddStringToObject(root, "filter", maix_filter_key(cst.filter));
+    cJSON_AddStringToObject(root, "filter_name", flt_desc);
+    cJSON_AddNumberToObject(root, "filter_id", (int)cst.filter);
+    cJSON_AddNumberToObject(root, "filter_count", flt_cnt);
     cJSON_AddBoolToObject(root, "recording", cst.recording);
     cJSON_AddNumberToObject(root, "bat_mv", maix_hw_battery_mv());
     cJSON_AddNumberToObject(root, "psram", (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -370,6 +414,7 @@ static esp_err_t h_app(httpd_req_t *req)
     char *b = read_req_body(req, 64);
     if (!b) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad app");
     if (strcmp(b, "camera") == 0) maix_ui_set_app(MAIX_APP_CAMERA);
+    else if (strcmp(b, "filters") == 0) maix_ui_set_app(MAIX_APP_FILTERS);
     else if (strcmp(b, "face") == 0) maix_ui_set_app(MAIX_APP_FACE_AI);
     else if (strcmp(b, "person") == 0) maix_ui_set_app(MAIX_APP_PERSON_AI);
     else if (strcmp(b, "blobs") == 0) maix_ui_set_app(MAIX_APP_BLOBS);
@@ -406,8 +451,8 @@ static esp_err_t h_iso(httpd_req_t *req)
 {
     char *b = read_req_body(req, 32);
     if (!b) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad iso");
-    if (strcmp(b, "auto") == 0 || strcmp(b, "0") == 0) {
-        maix_cam_set_iso(0);
+    if (strcmp(b, "auto") == 0 || strcmp(b, "auto_eval") == 0 || strcmp(b, "0") == 0) {
+        maix_cam_iso_auto_eval();
     } else if (strcmp(b, "up") == 0) {
         maix_cam_iso_step(+1);
     } else if (strcmp(b, "down") == 0) {
@@ -418,8 +463,29 @@ static esp_err_t h_iso(httpd_req_t *req)
     }
     free(b);
     char resp[24];
-    maix_cam_format_iso(maix_cam_get_iso(), maix_cam_is_iso_manual(), resp, sizeof(resp));
+    if (maix_cam_is_iso_evaluating()) {
+        snprintf(resp, sizeof(resp), "EVAL");
+    } else {
+        maix_cam_format_iso(maix_cam_get_iso(), maix_cam_is_iso_manual(), resp, sizeof(resp));
+    }
     return httpd_resp_sendstr(req, resp);
+}
+
+static esp_err_t h_filter(httpd_req_t *req)
+{
+    char *b = read_req_body(req, 48);
+    if (!b) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad filter");
+    if (strcmp(b, "next") == 0 || strcmp(b, "+1") == 0) {
+        maix_cam_filter_step(+1);
+    } else if (strcmp(b, "prev") == 0 || strcmp(b, "-1") == 0) {
+        maix_cam_filter_step(-1);
+    } else if (strcmp(b, "reset") == 0) {
+        maix_filter_reset_all(true);
+    } else {
+        maix_cam_set_filter(maix_filter_from_key(b));
+    }
+    free(b);
+    return httpd_resp_sendstr(req, maix_filter_name(maix_cam_get_filter()));
 }
 
 static esp_err_t h_photo(httpd_req_t *req)
@@ -774,7 +840,7 @@ esp_err_t maix_web_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.ctrl_port = 32768;
-    cfg.max_uri_handlers = 28;
+    cfg.max_uri_handlers = 32;
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
 
@@ -795,6 +861,7 @@ esp_err_t maix_web_start(void)
         {"/api/app",          HTTP_POST, h_app,          NULL},
         {"/api/led",          HTTP_POST, h_led,          NULL},
         {"/api/iso",          HTTP_POST, h_iso,          NULL},
+        {"/api/filter",       HTTP_POST, h_filter,       NULL},
         {"/api/photo",        HTTP_POST, h_photo,        NULL},
         {"/api/record",       HTTP_POST, h_record,       NULL},
         {"/snapshot.jpg",     HTTP_GET,  h_snapshot,     NULL},

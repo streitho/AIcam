@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "maix_filters.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,8 +33,10 @@ typedef struct {
     bool exp_evaluating;        /* true while auto optimum evaluation is running */
     uint16_t iso;               /* Current ISO equivalent (100..3200; 0 = unknown) */
     bool iso_manual;            /* true = manual OV2710 AGC gain, false = AUTO AGC */
+    bool iso_evaluating;        /* true while auto ISO optimum evaluation is running */
     maix_cam_sr_mode_t sr_mode; /* 0=OFF, 1=FAST, 2=HQ */
-    bool xor_contrast;          /* Neighbor-pixel XOR contrast enhancement */
+    bool xor_contrast;          /* Neighbor-pixel XOR contrast enhancement (compat alias) */
+    maix_filter_id_t filter;    /* Active live MaixCAM2 / K230 filter preset */
     bool hflip;
     bool vflip;
     uint32_t frame_count;
@@ -57,17 +60,22 @@ uint32_t maix_cam_get_exposure_us(void);
 bool maix_cam_is_exposure_evaluating(void);
 void maix_cam_format_exposure(uint32_t us, char *out, size_t out_cap);
 
-/* Hardware analog gain / ISO control on OV2710 (AUTO, 100, 200, 400, 800, 1600, 3200) */
-void maix_cam_iso_step(int delta);       /* +1 = higher ISO, -1 = lower ISO / AUTO */
-void maix_cam_set_iso(uint16_t iso);     /* 0 = AUTO, or 100..3200 */
+/* Hardware analog gain / ISO control on OV2710 (100, 200, 400, 800, 1600, 3200) */
+void maix_cam_iso_step(int delta);       /* +1 = higher ISO, -1 = lower ISO (manual, keeps exposure fixed) */
+void maix_cam_set_iso(uint16_t iso);     /* 0 = auto-optimize & lock manual, or 100..3200 manual */
+void maix_cam_iso_auto_eval(void);       /* Evaluate scene & lock optimal ISO as manual (keeps exposure fixed) */
 uint16_t maix_cam_get_iso(void);
 bool maix_cam_is_iso_manual(void);
+bool maix_cam_is_iso_evaluating(void);
 void maix_cam_format_iso(uint16_t iso, bool manual, char *out, size_t out_cap);
 void maix_cam_set_sr_mode(maix_cam_sr_mode_t mode);
 maix_cam_sr_mode_t maix_cam_get_sr_mode(void);
 const char *maix_cam_sr_mode_name(maix_cam_sr_mode_t mode);
 void maix_cam_set_xor_contrast(bool enable);
 bool maix_cam_get_xor_contrast(void);
+void maix_cam_set_filter(maix_filter_id_t flt);
+maix_filter_id_t maix_cam_get_filter(void);
+maix_filter_id_t maix_cam_filter_step(int delta);
 void maix_cam_set_flip(bool hflip, bool vflip);
 
 /* Capture latest 320x240 RGB565 frame into dst (must be >= 320*240*2 bytes).

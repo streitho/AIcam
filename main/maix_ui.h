@@ -11,6 +11,7 @@ extern "C" {
 typedef enum {
     MAIX_APP_LAUNCHER = 0,
     MAIX_APP_CAMERA,
+    MAIX_APP_FILTERS,
     MAIX_APP_FACE_AI,
     MAIX_APP_PERSON_AI,
     MAIX_APP_BLOBS,

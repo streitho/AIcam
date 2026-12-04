@@ -4,6 +4,7 @@
 #include "maix_camera.h"
 #include "maix_comm.h"
 #include "maix_cv.h"
+#include "maix_filters.h"
 #include "maix_hw.h"
 #include "maix_wifi.h"
 #include "pocketpy.h"
@@ -110,6 +111,9 @@ static bool fn_cam_read(int argc, py_StackRef argv)
 {
     (void)argc; (void)argv;
     bool ok = maix_cam_read_rgb565(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, 200);
+    if (ok) {
+        maix_filter_apply_active_pipeline(s_py_fb, MAIX_CAM_W, MAIX_CAM_H);
+    }
     int64_t now = esp_timer_get_time();
     if (s_fps_last_us > 0 && now > s_fps_last_us) {
         float inst = 1000000.0f / (float)(now - s_fps_last_us);
@@ -348,6 +352,269 @@ static bool fn_img_save(int argc, py_StackRef argv)
     return true;
 }
 
+/* MaixCAM 2 + Yahboom K230 native filter bindings */
+static bool fn_flt_gaussian(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    maix_flt_gaussian(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_mean(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    maix_flt_mean(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_median(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    py_f64 pct = 0.5;
+    if (argc >= 2 && !py_castfloat(py_arg(1), &pct)) return false;
+    maix_flt_median(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz, (float)pct);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_mode(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    maix_flt_mode(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_midpoint(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    py_f64 bias = 0.5;
+    if (argc >= 2 && !py_castfloat(py_arg(1), &bias)) return false;
+    maix_flt_midpoint(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz, (float)bias);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_bilateral(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    py_f64 cs = 0.14, ss = 1.2;
+    if (argc >= 2 && !py_castfloat(py_arg(1), &cs)) return false;
+    if (argc >= 3 && !py_castfloat(py_arg(2), &ss)) return false;
+    maix_flt_bilateral(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz, (float)cs, (float)ss);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_laplacian(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    bool sharpen = argc >= 2 ? py_tobool(py_arg(1)) : false;
+    maix_flt_laplacian(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz, sharpen);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_morph(int argc, py_StackRef argv)
+{
+    int8_t k[9] = {0, -1, 0, -1, 5, -1, 0, -1, 0};
+    if (argc >= 1 && py_islist(py_arg(0)) && py_list_len(py_arg(0)) >= 9) {
+        for (int i = 0; i < 9; i++) {
+            k[i] = (int8_t)py_toint(py_list_getitem(py_arg(0), i));
+        }
+    }
+    py_f64 mul = 1.0;
+    if (argc >= 2 && !py_castfloat(py_arg(1), &mul)) return false;
+    int add = argc >= 3 ? (int)py_toint(py_arg(2)) : 0;
+    maix_flt_morph3x3(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, k, (float)mul, add);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_erode(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    maix_flt_erode(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_dilate(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    maix_flt_dilate(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_open(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    maix_flt_open(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_close(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    maix_flt_close(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_histeq(int argc, py_StackRef argv)
+{
+    bool adaptive = argc >= 1 ? py_tobool(py_arg(0)) : false;
+    py_f64 clip = 3.0;
+    if (argc >= 2 && !py_castfloat(py_arg(1), &clip)) return false;
+    maix_flt_histeq(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, adaptive, (float)clip);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_gamma_corr(int argc, py_StackRef argv)
+{
+    py_f64 g = 1.0, c = 1.0, b = 0.0;
+    if (argc >= 1 && !py_castfloat(py_arg(0), &g)) return false;
+    if (argc >= 2 && !py_castfloat(py_arg(1), &c)) return false;
+    if (argc >= 3 && !py_castfloat(py_arg(2), &b)) return false;
+    maix_flt_gamma_corr(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, (float)g, (float)c, (float)b);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_negate(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_flt_negate(s_py_fb, MAIX_CAM_W, MAIX_CAM_H);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_binary(int argc, py_StackRef argv)
+{
+    bool inv = argc >= 2 ? py_tobool(py_arg(1)) : false;
+    if (argc >= 1 && py_islist(py_arg(0)) && py_list_len(py_arg(0)) > 0) {
+        py_Ref tlist = py_arg(0);
+        maix_lab_thresh_t th[8];
+        int n_th = 0;
+        int len = py_list_len(tlist);
+        for (int i = 0; i < len && n_th < 8; i++) {
+            py_Ref item = py_list_getitem(tlist, i);
+            if (py_islist(item) && py_list_len(item) >= 6) {
+                th[n_th].l_min = (int8_t)py_toint(py_list_getitem(item, 0));
+                th[n_th].l_max = (int8_t)py_toint(py_list_getitem(item, 1));
+                th[n_th].a_min = (int8_t)py_toint(py_list_getitem(item, 2));
+                th[n_th].a_max = (int8_t)py_toint(py_list_getitem(item, 3));
+                th[n_th].b_min = (int8_t)py_toint(py_list_getitem(item, 4));
+                th[n_th].b_max = (int8_t)py_toint(py_list_getitem(item, 5));
+                n_th++;
+            }
+        }
+        maix_flt_binary_lab(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, th, n_th, inv);
+    } else {
+        maix_flt_binary_otsu(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, inv);
+    }
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_cartoon(int argc, py_StackRef argv)
+{
+    int sz = argc >= 1 ? (int)py_toint(py_arg(0)) : 1;
+    maix_flt_cartoon(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, sz);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_canny(int argc, py_StackRef argv)
+{
+    int lo = argc >= 1 ? (int)py_toint(py_arg(0)) : 50;
+    int hi = argc >= 2 ? (int)py_toint(py_arg(1)) : 120;
+    maix_flt_canny(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, lo, hi);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_grayscale(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_flt_grayscale(s_py_fb, MAIX_CAM_W, MAIX_CAM_H);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_rainbow(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_flt_rainbow(s_py_fb, MAIX_CAM_W, MAIX_CAM_H);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_chrominvar(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_flt_chrominvar(s_py_fb, MAIX_CAM_W, MAIX_CAM_H);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_illuminvar(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_flt_illuminvar(s_py_fb, MAIX_CAM_W, MAIX_CAM_H);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_lens_corr(int argc, py_StackRef argv)
+{
+    py_f64 strength = 1.8, zoom = 1.0;
+    if (argc >= 1 && !py_castfloat(py_arg(0), &strength)) return false;
+    if (argc >= 2 && !py_castfloat(py_arg(1), &zoom)) return false;
+    maix_flt_lens_corr(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, (float)strength, (float)zoom);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_linpolar(int argc, py_StackRef argv)
+{
+    bool rev = argc >= 1 ? py_tobool(py_arg(0)) : false;
+    maix_flt_linpolar(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, rev);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_logpolar(int argc, py_StackRef argv)
+{
+    bool rev = argc >= 1 ? py_tobool(py_arg(0)) : false;
+    maix_flt_logpolar(s_py_fb, MAIX_CAM_W, MAIX_CAM_H, rev);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_xor(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_cv_apply_xor_contrast(s_py_fb, MAIX_CAM_W, MAIX_CAM_H);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_flt_preset(int argc, py_StackRef argv)
+{
+    if (argc >= 1) {
+        const char *k = py_tostr(py_arg(0));
+        maix_filter_apply_preset(maix_filter_from_key(k), s_py_fb, MAIX_CAM_W, MAIX_CAM_H);
+    }
+    py_newnone(py_retval());
+    return true;
+}
+
 static bool fn_comm_report(int argc, py_StackRef argv)
 {
     PY_CHECK_ARGC(2);
@@ -569,9 +836,46 @@ static const char *k_maix_bootstrap_py =
     "        return _maix.find_blobs(thresholds, int(area_threshold), int(pixels_threshold))\n"
     "    def find_lines(self, threshold=35):\n"
     "        return _maix.find_lines(int(threshold))\n"
-    "    def find_edges(self, threshold=45, overlay=True):\n"
-    "        _maix.find_edges(int(threshold), bool(overlay))\n"
+    "    def find_edges(self, edge_type=0, threshold=None, overlay=False):\n"
+    "        if edge_type == 1:\n"
+    "            lo, hi = (int(threshold[0]), int(threshold[1])) if isinstance(threshold, (tuple, list)) and len(threshold) >= 2 else (50, 120)\n"
+    "            _maix.flt_canny(lo, hi)\n"
+    "        else:\n"
+    "            th = int(threshold[0]) if isinstance(threshold, (tuple, list)) and len(threshold) >= 1 else (int(threshold) if threshold is not None else (int(edge_type) if edge_type > 1 else 45))\n"
+    "            _maix.find_edges(th, bool(overlay))\n"
     "        return self\n"
+    "    def gaussian(self, size=1): _maix.flt_gaussian(int(size)); return self\n"
+    "    def mean(self, size=1): _maix.flt_mean(int(size)); return self\n"
+    "    def median(self, size=1, percentile=0.5): _maix.flt_median(int(size), float(percentile)); return self\n"
+    "    def mode(self, size=1): _maix.flt_mode(int(size)); return self\n"
+    "    def midpoint(self, size=1, bias=0.5): _maix.flt_midpoint(int(size), float(bias)); return self\n"
+    "    def bilateral(self, size=1, color_sigma=0.14, space_sigma=1.2): _maix.flt_bilateral(int(size), float(color_sigma), float(space_sigma)); return self\n"
+    "    def laplacian(self, size=1, sharpen=False): _maix.flt_laplacian(int(size), bool(sharpen)); return self\n"
+    "    def sharpen(self): _maix.flt_laplacian(1, True); return self\n"
+    "    def morph(self, size=1, kernel=None, mul=1.0, add=0): _maix.flt_morph(list(kernel) if kernel else [0,-1,0,-1,5,-1,0,-1,0], float(mul), int(add)); return self\n"
+    "    def erode(self, size=1): _maix.flt_erode(int(size)); return self\n"
+    "    def dilate(self, size=1): _maix.flt_dilate(int(size)); return self\n"
+    "    def open(self, size=1): _maix.flt_open(int(size)); return self\n"
+    "    def close(self, size=1): _maix.flt_close(int(size)); return self\n"
+    "    def histeq(self, adaptive=False, clip_limit=3.0): _maix.flt_histeq(bool(adaptive), float(clip_limit)); return self\n"
+    "    def gamma_corr(self, gamma=1.0, contrast=1.0, brightness=0.0): _maix.flt_gamma_corr(float(gamma), float(contrast), float(brightness)); return self\n"
+    "    def negate(self): _maix.flt_negate(); return self\n"
+    "    def invert(self): _maix.flt_negate(); return self\n"
+    "    def binary(self, thresholds=None, invert=False):\n"
+    "        ths = [list(t) for t in thresholds] if thresholds else None\n"
+    "        _maix.flt_binary(ths, bool(invert))\n"
+    "        return self\n"
+    "    def cartoon(self, size=1): _maix.flt_cartoon(int(size)); return self\n"
+    "    def chrominvar(self): _maix.flt_chrominvar(); return self\n"
+    "    def illuminvar(self): _maix.flt_illuminvar(); return self\n"
+    "    def lens_corr(self, strength=1.8, zoom=1.0): _maix.flt_lens_corr(float(strength), float(zoom)); return self\n"
+    "    def linpolar(self, reverse=False): _maix.flt_linpolar(bool(reverse)); return self\n"
+    "    def logpolar(self, reverse=False): _maix.flt_logpolar(bool(reverse)); return self\n"
+    "    def to_grayscale(self): _maix.flt_grayscale(); return self\n"
+    "    def to_rainbow(self): _maix.flt_rainbow(); return self\n"
+    "    def to_ironbow(self): _maix.flt_rainbow(); return self\n"
+    "    def xor_contrast(self): _maix.flt_xor(); return self\n"
+    "    def filter(self, name): _maix.flt_preset(str(name)); return self\n"
     "    def find_qrcodes(self):\n"
     "        return _maix.find_qrcodes()\n"
     "    def save(self, path=''):\n"
@@ -579,6 +883,8 @@ static const char *k_maix_bootstrap_py =
     "\n"
     "class _ImageMod:\n"
     "    Color = _Color\n"
+    "    EDGE_SIMPLE = 0\n"
+    "    EDGE_CANNY = 1\n"
     "    COLOR_RED = _Color(255, 48, 48)\n"
     "    COLOR_GREEN = _Color(40, 235, 90)\n"
     "    COLOR_BLUE = _Color(50, 145, 255)\n"
@@ -724,6 +1030,33 @@ static void register_maix_modules(void)
     py_bindfunc(m, "ble_status",    fn_ble_status);
     py_bindfunc(m, "ble_connected", fn_ble_connected);
     py_bindfunc(m, "ble_volume",    fn_ble_volume);
+    py_bindfunc(m, "flt_gaussian",  fn_flt_gaussian);
+    py_bindfunc(m, "flt_mean",      fn_flt_mean);
+    py_bindfunc(m, "flt_median",    fn_flt_median);
+    py_bindfunc(m, "flt_mode",      fn_flt_mode);
+    py_bindfunc(m, "flt_midpoint",  fn_flt_midpoint);
+    py_bindfunc(m, "flt_bilateral", fn_flt_bilateral);
+    py_bindfunc(m, "flt_laplacian", fn_flt_laplacian);
+    py_bindfunc(m, "flt_morph",     fn_flt_morph);
+    py_bindfunc(m, "flt_erode",     fn_flt_erode);
+    py_bindfunc(m, "flt_dilate",    fn_flt_dilate);
+    py_bindfunc(m, "flt_open",      fn_flt_open);
+    py_bindfunc(m, "flt_close",     fn_flt_close);
+    py_bindfunc(m, "flt_histeq",    fn_flt_histeq);
+    py_bindfunc(m, "flt_gamma_corr",fn_flt_gamma_corr);
+    py_bindfunc(m, "flt_negate",    fn_flt_negate);
+    py_bindfunc(m, "flt_binary",    fn_flt_binary);
+    py_bindfunc(m, "flt_cartoon",   fn_flt_cartoon);
+    py_bindfunc(m, "flt_canny",     fn_flt_canny);
+    py_bindfunc(m, "flt_grayscale", fn_flt_grayscale);
+    py_bindfunc(m, "flt_rainbow",   fn_flt_rainbow);
+    py_bindfunc(m, "flt_chrominvar",fn_flt_chrominvar);
+    py_bindfunc(m, "flt_illuminvar",fn_flt_illuminvar);
+    py_bindfunc(m, "flt_lens_corr", fn_flt_lens_corr);
+    py_bindfunc(m, "flt_linpolar",  fn_flt_linpolar);
+    py_bindfunc(m, "flt_logpolar",  fn_flt_logpolar);
+    py_bindfunc(m, "flt_xor",       fn_flt_xor);
+    py_bindfunc(m, "flt_preset",    fn_flt_preset);
 
     py_GlobalRef maix_mod = py_newmodule("maix");
     if (!py_exec(k_maix_bootstrap_py, "<maix_init>", EXEC_MODE, maix_mod)) {
