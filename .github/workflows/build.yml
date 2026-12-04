@@ -30,7 +30,7 @@ jobs:
           source /opt/esp/idf/export.sh
           export IDF_CCACHE_ENABLE=1
           idf.py -DIDF_TARGET=esp32p4 build
-          esptool.py --chip esp32p4 merge_bin -o build/aicam_p4_eye_merged.bin @build/flash_args
+          (cd build && esptool.py --chip esp32p4 merge_bin -o aicam_p4_eye_merged.bin @flash_args)
           ls -lh build/aicam_p4_eye_merged.bin build/*.bin
 
       - name: Upload merged firmware artifact
