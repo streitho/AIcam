@@ -45,6 +45,9 @@ static i2c_master_dev_handle_t s_ov_i2c = NULL;
 static volatile bool s_exp_apply_req = false;
 static volatile bool s_exp_auto_eval_req = false;
 static volatile uint32_t s_exp_target_us = 16667;
+static volatile bool s_iso_apply_req = false;
+static volatile bool s_iso_target_manual = false;
+static volatile uint16_t s_iso_target_val = 0; /* 0 = AUTO, else 100..3200 */
 static uint16_t *s_raw_frame = NULL;    /* 320x240 RGB565 latest raw sensor frame */
 static uint32_t s_raw_seq = 0;
 
@@ -61,15 +64,24 @@ static FILE *s_rec_file = NULL;
 static uint32_t s_photo_idx = 0;
 static uint32_t s_vid_idx = 0;
 
-/* OV2710 hardware I2C/SCCB exposure control (0x36 on BSP I2C bus) */
+/* OV2710 hardware I2C/SCCB exposure & AGC gain (ISO) control (0x36 on BSP I2C bus) */
 #define OV2710_I2C_ADDR    0x36
 #define OV2710_REG_EXP_H   0x3500
 #define OV2710_REG_EXP_M   0x3501
 #define OV2710_REG_EXP_L   0x3502
-#define OV2710_REG_AEC_MAN 0x3503
+#define OV2710_REG_AEC_MAN 0x3503 /* bit0=manual AEC(exposure), bit1=manual AGC(gain/ISO) */
+#define OV2710_REG_GAIN_H  0x350A /* bit0 = 2x gain stage 5 */
+#define OV2710_REG_GAIN_L  0x350B /* bits7:4 = 2x stages 1..4, bits3:0 = frac/16 */
 #define OV2710_REG_VTS_H   0x380E
 #define OV2710_REG_VTS_L   0x380F
 #define OV2710_VTS_DEFAULT 1322
+
+/* ISO steps: index 0 = AUTO, indices 1..6 = 1x, 2x, 4x, 8x, 16x, 32x analog gain */
+static const uint16_t k_iso_steps[] = {0, 100, 200, 400, 800, 1600, 3200};
+static const uint8_t  k_iso_reg_h[] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+static const uint8_t  k_iso_reg_l[] = {0x00, 0x00, 0x10, 0x30, 0x70, 0xF0, 0xF0};
+static const int k_iso_step_count = (int)(sizeof(k_iso_steps) / sizeof(k_iso_steps[0]));
+static int s_iso_idx = 0; /* Default -> AUTO */
 
 static const uint32_t k_exp_steps_us[] = {
        250,    /* 1/4000s */
@@ -144,6 +156,31 @@ static uint32_t ov_read_exposure_us_locked(void)
     return us > 100 ? us : 250;
 }
 
+static uint16_t ov_read_iso_locked(void)
+{
+    uint8_t gh = 0, gl = 0;
+    if (ov_read_reg(OV2710_REG_GAIN_H, &gh) != ESP_OK ||
+        ov_read_reg(OV2710_REG_GAIN_L, &gl) != ESP_OK) {
+        return s_st.iso ? s_st.iso : 100;
+    }
+    float gain = ((float)(gl & 0x0F) / 16.0f + 1.0f) *
+                 (float)(((gh >> 0) & 1) + 1) *
+                 (float)(((gl >> 7) & 1) + 1) *
+                 (float)(((gl >> 6) & 1) + 1) *
+                 (float)(((gl >> 5) & 1) + 1) *
+                 (float)(((gl >> 4) & 1) + 1);
+    int iso = (int)(gain * 100.0f + 0.5f);
+    if (iso < 100) iso = 100;
+    if (iso > 6400) iso = 6400;
+    return (uint16_t)iso;
+}
+
+static void ov_write_aec_agc_mode_locked(bool exp_man, bool iso_man)
+{
+    uint8_t mode = (uint8_t)((exp_man ? 0x01 : 0x00) | (iso_man ? 0x02 : 0x00));
+    ov_write_reg(OV2710_REG_AEC_MAN, mode);
+}
+
 static void ov_apply_manual_exposure(uint32_t us)
 {
     if (!s_i2c_lock) return;
@@ -157,16 +194,36 @@ static void ov_apply_manual_exposure(uint32_t us)
         if (vts > 0x7FFF) vts = 0x7FFF;
         uint32_t exp_reg = lines << 4;
 
-        /* Lock manual AEC + manual AGC so sensor holds gain steady while shutter changes */
         ov_write_reg(OV2710_REG_VTS_H, (uint8_t)((vts >> 8) & 0xFF));
         ov_write_reg(OV2710_REG_VTS_L, (uint8_t)(vts & 0xFF));
-        ov_write_reg(OV2710_REG_AEC_MAN, 0x03);
+        /* Lock manual AEC (and keep AGC manual if user selected manual ISO or hold steady) */
+        ov_write_aec_agc_mode_locked(true, s_st.iso_manual);
         ov_write_reg(OV2710_REG_EXP_H, (uint8_t)((exp_reg >> 16) & 0x0F));
         ov_write_reg(OV2710_REG_EXP_M, (uint8_t)((exp_reg >> 8) & 0xFF));
         ov_write_reg(OV2710_REG_EXP_L, (uint8_t)(exp_reg & 0xFF));
     }
     s_st.exposure_us = us;
     s_st.exp_manual = true;
+    xSemaphoreGive(s_i2c_lock);
+}
+
+static void ov_apply_iso(bool manual, int step_idx)
+{
+    if (!s_i2c_lock) return;
+    xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+    s_st.iso_manual = manual;
+    if (s_ov_i2c) {
+        ov_write_aec_agc_mode_locked(s_st.exp_manual, manual);
+        if (manual && step_idx >= 1 && step_idx < k_iso_step_count) {
+            ov_write_reg(OV2710_REG_GAIN_H, k_iso_reg_h[step_idx]);
+            ov_write_reg(OV2710_REG_GAIN_L, k_iso_reg_l[step_idx]);
+            s_st.iso = k_iso_steps[step_idx];
+        } else {
+            s_st.iso = ov_read_iso_locked();
+        }
+    } else {
+        s_st.iso = (manual && step_idx >= 1 && step_idx < k_iso_step_count) ? k_iso_steps[step_idx] : 100;
+    }
     xSemaphoreGive(s_i2c_lock);
 }
 
@@ -177,7 +234,7 @@ static void ov_enable_auto_aec(void)
     if (s_ov_i2c) {
         ov_write_reg(OV2710_REG_VTS_H, (uint8_t)((OV2710_VTS_DEFAULT >> 8) & 0xFF));
         ov_write_reg(OV2710_REG_VTS_L, (uint8_t)(OV2710_VTS_DEFAULT & 0xFF));
-        ov_write_reg(OV2710_REG_AEC_MAN, 0x00);
+        ov_write_aec_agc_mode_locked(false, s_st.iso_manual);
     }
     xSemaphoreGive(s_i2c_lock);
 }
@@ -668,7 +725,11 @@ static void cam_capture_task(void *arg)
     int auto_eval_settle = 12;
 
     while (1) {
-        /* Handle queued hardware exposure updates cleanly from the camera task */
+        /* Handle queued hardware exposure & ISO updates cleanly from the camera task */
+        if (s_iso_apply_req) {
+            s_iso_apply_req = false;
+            ov_apply_iso(s_iso_target_manual, s_iso_idx);
+        }
         if (s_exp_auto_eval_req) {
             s_exp_auto_eval_req = false;
             ov_enable_auto_aec();
@@ -712,6 +773,11 @@ static void cam_capture_task(void *arg)
             s_st.fps = (float)fps_frames * 1000000.0f / (float)(now - fps_t0);
             fps_frames = 0;
             fps_t0 = now;
+            if (!s_st.iso_manual && s_i2c_lock && s_ov_i2c) {
+                xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+                s_st.iso = ov_read_iso_locked();
+                xSemaphoreGive(s_i2c_lock);
+            }
         }
     }
 }
@@ -831,6 +897,60 @@ void maix_cam_format_exposure(uint32_t us, char *out, size_t out_cap)
         }
     } else {
         snprintf(out, out_cap, "%.1fs", (float)us / 1000000.0f);
+    }
+}
+
+void maix_cam_iso_step(int delta)
+{
+    if (delta == 0) return;
+    int nxt = s_iso_idx + (delta > 0 ? 1 : -1);
+    if (nxt < 0) nxt = 0;
+    if (nxt >= k_iso_step_count) nxt = k_iso_step_count - 1;
+    s_iso_idx = nxt;
+    s_iso_target_manual = (s_iso_idx > 0);
+    s_iso_target_val = k_iso_steps[s_iso_idx];
+    s_st.iso_manual = s_iso_target_manual;
+    if (s_iso_target_manual) s_st.iso = s_iso_target_val;
+    s_iso_apply_req = true;
+}
+
+void maix_cam_set_iso(uint16_t iso)
+{
+    if (iso == 0) {
+        s_iso_idx = 0;
+        s_iso_target_manual = false;
+        s_iso_target_val = 0;
+        s_st.iso_manual = false;
+        s_iso_apply_req = true;
+        return;
+    }
+    int best = 1;
+    int best_d = abs((int)iso - (int)k_iso_steps[1]);
+    for (int i = 2; i < k_iso_step_count; i++) {
+        int d = abs((int)iso - (int)k_iso_steps[i]);
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    s_iso_idx = best;
+    s_iso_target_manual = true;
+    s_iso_target_val = k_iso_steps[best];
+    s_st.iso_manual = true;
+    s_st.iso = s_iso_target_val;
+    s_iso_apply_req = true;
+}
+
+uint16_t maix_cam_get_iso(void) { return s_st.iso ? s_st.iso : 100; }
+bool maix_cam_is_iso_manual(void) { return s_st.iso_manual; }
+
+void maix_cam_format_iso(uint16_t iso, bool manual, char *out, size_t out_cap)
+{
+    if (!out || out_cap == 0) return;
+    if (!manual) {
+        snprintf(out, out_cap, "AUTO");
+    } else {
+        snprintf(out, out_cap, "%u", (unsigned)(iso ? iso : 100));
     }
 }
 

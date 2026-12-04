@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "miniz.h"
 
 static const char *TAG = "maix_vec3d";
 
@@ -61,9 +62,8 @@ typedef struct {
     uint8_t *proj_vis;      /* MAX_NODES */
     int16_t *hash_head;     /* HASH_COLS*HASH_ROWS */
     int16_t *hash_next;     /* MAX_NODES */
-    /* Cut-out triangle texture atlas (320x240) + 8-neighbor Gaussian filter + Z-buffer */
-    uint16_t *tex_raw;      /* 320*240 raw cutout inside triangles */
-    uint16_t *tex_rgb565;   /* 320*240 8-neighbor Gaussian-filtered triangle texture */
+    /* Cut-out triangle texture atlas (320x240 raw cutout) + Z-buffer */
+    uint16_t *tex_rgb565;   /* 320*240 raw cutout inside triangles */
     uint8_t  *tex_mask;     /* 320*240 1 = inside a triangle cutout */
     uint16_t *zbuf;         /* 320*240 depth buffer for textured 3D rendering */
 } vec3d_work_t;
@@ -596,7 +596,7 @@ static void build_vector_edges(void)
     }
 }
 
-/* --- Stage 3b: Extract Triangles from Vector Graph + Cut-Out & 8-Neighbor Gaussian Texture Bake --- */
+/* --- Stage 3b: Extract Triangles from Vector Graph + Raw Cut-Out Texture Bake --- */
 
 static void build_vector_triangles(void)
 {
@@ -679,15 +679,13 @@ static inline float edge_fn(float ax, float ay, float bx, float by, float px, fl
     return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
 }
 
-/* Cut out the live camera picture strictly inside each triangle, then apply a
- * mask-aware 3x3 Gaussian filter over every pixel and its 8 neighbors ([1 2 1; 2 4 2; 1 2 1])
- * and store the result as the 3D mesh texture atlas (s_wk.tex_rgb565). */
+/* Cut out the raw live camera picture strictly inside each triangle (no Gaussian filtering)
+ * and store the result as the 3D mesh texture atlas (s_wk.tex_rgb565 + s_wk.tex_mask). */
 static void bake_triangle_textures(const uint16_t *fb320)
 {
-    if (!fb320 || s_tri_cnt <= 0 || !s_wk.tex_raw || !s_wk.tex_rgb565 || !s_wk.tex_mask) return;
+    if (!fb320 || s_tri_cnt <= 0 || !s_wk.tex_rgb565 || !s_wk.tex_mask) return;
 
     memset(s_wk.tex_mask,   0, MAIX_CAM_W * MAIX_CAM_H);
-    memset(s_wk.tex_raw,    0, MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t));
     memset(s_wk.tex_rgb565, 0, MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t));
 
     /* Snapshot exact baked UV coordinates on all nodes */
@@ -696,8 +694,8 @@ static void bake_triangle_textures(const uint16_t *fb320)
         s_wk.nodes[i].tv = clamp_f(s_wk.nodes[i].v, 0.0f, (float)(MAIX_CAM_H - 1));
     }
 
-    /* Step A: Cut out camera pixels strictly inside every triangle */
-    int min_gx = MAIX_CAM_W, min_gy = MAIX_CAM_H, max_gx = 0, max_gy = 0;
+    /* Cut out raw camera pixels strictly inside every triangle */
+    bool any_px = false;
     for (int t = 0; t < s_tri_cnt; t++) {
         const maix_vec3d_node_t *na = &s_wk.nodes[s_wk.tris[t].a];
         const maix_vec3d_node_t *nb = &s_wk.nodes[s_wk.tris[t].b];
@@ -715,10 +713,6 @@ static void bake_triangle_textures(const uint16_t *fb320)
         int x1 = clamp_i((int)ceilf (fmaxf(ax, fmaxf(bx, cx))), 0, MAIX_CAM_W - 1);
         int y0 = clamp_i((int)floorf(fminf(ay, fminf(by, cy))), 0, MAIX_CAM_H - 1);
         int y1 = clamp_i((int)ceilf (fmaxf(ay, fmaxf(by, cy))), 0, MAIX_CAM_H - 1);
-        if (x0 < min_gx) min_gx = x0;
-        if (y0 < min_gy) min_gy = y0;
-        if (x1 > max_gx) max_gx = x1;
-        if (y1 > max_gy) max_gy = y1;
 
         for (int y = y0; y <= y1; y++) {
             float py = (float)y + 0.5f;
@@ -729,50 +723,15 @@ static void bake_triangle_textures(const uint16_t *fb320)
                     edge_fn(bx, by, cx, cy, px, py) >= 0.0f &&
                     edge_fn(cx, cy, ax, ay, px, py) >= 0.0f) {
                     int idx = row + x;
-                    s_wk.tex_raw[idx] = fb320[idx];
+                    s_wk.tex_rgb565[idx] = fb320[idx];
                     s_wk.tex_mask[idx] = 1;
+                    any_px = true;
                 }
             }
         }
     }
 
-    if (min_gx > max_gx || min_gy > max_gy) return;
-
-    /* Step B: 3x3 Gaussian filter over each cut-out pixel and its 8 neighbors
-     * Kernel weights: corners=1, edges=2, center=4 (normalized by active mask weight
-     * so triangle borders never bleed black outside pixels into the texture!) */
-    static const int8_t kw[9] = {1, 2, 1, 2, 4, 2, 1, 2, 1};
-    static const int8_t dx8[9] = {-1, 0, 1, -1, 0, 1, -1, 0, 1};
-    static const int8_t dy8[9] = {-1,-1,-1,  0, 0, 0,  1, 1, 1};
-
-    for (int y = min_gy; y <= max_gy; y++) {
-        int row = y * MAIX_CAM_W;
-        for (int x = min_gx; x <= max_gx; x++) {
-            int idx = row + x;
-            if (!s_wk.tex_mask[idx]) continue;
-
-            int sr = 0, sg = 0, sb = 0, sw = 0;
-            for (int k = 0; k < 9; k++) {
-                int nx = x + dx8[k];
-                int ny = y + dy8[k];
-                if (nx < 0 || nx >= MAIX_CAM_W || ny < 0 || ny >= MAIX_CAM_H) continue;
-                int ni = ny * MAIX_CAM_W + nx;
-                if (!s_wk.tex_mask[ni]) continue;
-                int w = kw[k];
-                uint16_t p = s_wk.tex_raw[ni];
-                sr += ((p >> 11) & 0x1F) * w;
-                sg += ((p >> 5)  & 0x3F) * w;
-                sb += (p         & 0x1F) * w;
-                sw += w;
-            }
-            if (sw > 0) {
-                int r = (sr + (sw >> 1)) / sw;
-                int g = (sg + (sw >> 1)) / sw;
-                int b = (sb + (sw >> 1)) / sw;
-                s_wk.tex_rgb565[idx] = (uint16_t)((r << 11) | (g << 5) | b);
-            }
-        }
-    }
+    if (!any_px) return;
 
     s_st.has_texture = true;
     s_tex_dirty = false;
@@ -1132,7 +1091,7 @@ static void render_3d_model_view(uint16_t *fb)
                                       &s_wk.proj_sx[i], &s_wk.proj_sy[i], &s_wk.proj_rz[i]) ? 1 : 0;
     }
 
-    /* Rasterize Z-buffered textured 3D triangles from the 8-neighbor Gaussian cutout atlas */
+    /* Rasterize Z-buffered textured 3D triangles from the raw cutout atlas */
     if (s_st.has_texture && s_tri_cnt > 0 && s_wk.tex_rgb565 && s_wk.zbuf) {
         memset(s_wk.zbuf, 0xFF, MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t));
         for (int t = 0; t < s_tri_cnt; t++) {
@@ -1249,7 +1208,6 @@ esp_err_t maix_vec3d_init(void)
     s_wk.proj_vis  = (uint8_t *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.hash_head = (int16_t *)heap_caps_calloc(HASH_COLS * HASH_ROWS, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.hash_next = (int16_t *)heap_caps_calloc(MAIX_VEC3D_MAX_NODES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_wk.tex_raw   = (uint16_t *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.tex_rgb565= (uint16_t *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.tex_mask  = (uint8_t  *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, 1,                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wk.zbuf      = (uint16_t *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1259,7 +1217,7 @@ esp_err_t maix_vec3d_init(void)
         !s_wk.xor_a || !s_wk.xor_b || !s_wk.xor_y || !s_wk.xor_cr || !s_wk.xor_cb ||
         !s_wk.nodes || !s_wk.edges || !s_wk.tris || !s_wk.cands || !s_wk.speeds ||
         !s_wk.proj_sx || !s_wk.proj_sy || !s_wk.proj_rz || !s_wk.proj_vis ||
-        !s_wk.hash_head || !s_wk.hash_next || !s_wk.tex_raw || !s_wk.tex_rgb565 ||
+        !s_wk.hash_head || !s_wk.hash_next || !s_wk.tex_rgb565 ||
         !s_wk.tex_mask || !s_wk.zbuf) {
         ESP_LOGE(TAG, "Failed to allocate Vec3D PSRAM buffers");
         return ESP_ERR_NO_MEM;
@@ -1312,7 +1270,7 @@ void maix_vec3d_process_and_render(uint16_t *fb_320x240)
         } else {
             track_nodes_and_update_3d(fb_320x240);
         }
-        /* Periodically cut out triangle pictures and run 8-neighbor Gaussian texture bake
+        /* Periodically cut out raw triangle pictures for the PNG texture atlas
          * (every 6th scan frame or whenever freshly seeded, BEFORE drawing overlays onto fb!) */
         s_scan_frame_cnt++;
         if (s_tri_cnt > 0 && (s_tex_dirty || (s_scan_frame_cnt % 6) == 0)) {
@@ -1448,19 +1406,55 @@ static char *base64_encode(const uint8_t *in, size_t len)
     return out;
 }
 
-bool maix_vec3d_export_texture_jpeg(uint8_t *dst, size_t dst_cap, size_t *out_len)
+bool maix_vec3d_export_texture_png(uint8_t *dst, size_t dst_cap, size_t *out_len)
 {
-    if (!dst || !out_len || !s_wk.tex_rgb565 || !s_st.has_texture) return false;
-    uint16_t *snap = (uint16_t *)heap_caps_malloc(MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!snap) return false;
+    if (!dst || !out_len || !s_wk.tex_rgb565 || !s_wk.tex_mask || !s_st.has_texture) return false;
+    const size_t npix = (size_t)MAIX_CAM_W * MAIX_CAM_H;
+    uint16_t *snap = (uint16_t *)heap_caps_malloc(npix * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t  *mask = (uint8_t  *)heap_caps_malloc(npix,                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t  *rgba = (uint8_t  *)heap_caps_malloc(npix * 4,                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!snap || !mask || !rgba) {
+        free(snap); free(mask); free(rgba);
+        return false;
+    }
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        memcpy(snap, s_wk.tex_rgb565, MAIX_CAM_W * MAIX_CAM_H * sizeof(uint16_t));
+        memcpy(snap, s_wk.tex_rgb565, npix * sizeof(uint16_t));
+        memcpy(mask, s_wk.tex_mask,   npix);
         xSemaphoreGive(s_lock);
     }
-    bool ok = maix_cam_encode_jpeg_buf(snap, MAIX_CAM_W, MAIX_CAM_H, 82, dst, dst_cap, out_len);
+
+    /* Pack crisp unfiltered cutout pixels into 32-bit RGBA (alpha=0 outside triangles) */
+    for (size_t i = 0; i < npix; i++) {
+        uint8_t *px = &rgba[i * 4];
+        if (mask[i]) {
+            uint16_t p = snap[i];
+            uint8_t r = (uint8_t)((p >> 8) & 0xF8);
+            uint8_t g = (uint8_t)((p >> 3) & 0xFC);
+            uint8_t b = (uint8_t)((p << 3) & 0xF8);
+            px[0] = (uint8_t)(r | (r >> 5));
+            px[1] = (uint8_t)(g | (g >> 6));
+            px[2] = (uint8_t)(b | (b >> 5));
+            px[3] = 255;
+        } else {
+            px[0] = 0; px[1] = 0; px[2] = 0; px[3] = 0;
+        }
+    }
     free(snap);
-    return ok;
+    free(mask);
+
+    size_t plen = 0;
+    void *png = tdefl_write_image_to_png_file_in_memory_ex(
+        rgba, MAIX_CAM_W, MAIX_CAM_H, 4, &plen, 1, MZ_FALSE);
+    free(rgba);
+    if (!png || plen == 0 || plen > dst_cap) {
+        if (png) mz_free(png);
+        return false;
+    }
+    memcpy(dst, png, plen);
+    mz_free(png);
+    *out_len = plen;
+    return true;
 }
 
 char *maix_vec3d_export_threejs_json(void)
@@ -1495,7 +1489,7 @@ char *maix_vec3d_export_threejs_json(void)
     cJSON_AddStringToObject(meta, "type", "BufferGeometry");
     cJSON_AddStringToObject(meta, "generator", "ESP32-P4-EYE MaixOS Vec3D Textured SfM");
     cJSON_AddBoolToObject(root, "hasTexture", has_tex);
-    cJSON_AddStringToObject(root, "textureUrl", "/api/vec3d/texture.jpg");
+    cJSON_AddStringToObject(root, "textureUrl", "/api/vec3d/texture.png");
 
     cJSON *data = cJSON_AddObjectToObject(root, "data");
     cJSON *attrs = cJSON_AddObjectToObject(data, "attributes");
@@ -1606,21 +1600,22 @@ char *maix_vec3d_export_gltf_json(void)
         nc = 1;
     }
 
-    /* Encode cut-out 8-neighbor Gaussian triangle texture atlas to embedded JPEG data URI */
+    /* Encode raw cut-out RGBA triangle texture atlas to embedded PNG data URI */
     char *tex_uri = NULL;
     if (has_tex && tc > 0) {
-        uint8_t *jpg = (uint8_t *)heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        size_t jlen = 0;
-        if (jpg && maix_vec3d_export_texture_jpeg(jpg, 96 * 1024, &jlen) && jlen > 0) {
-            char *jb64 = base64_encode(jpg, jlen);
-            if (jb64) {
-                size_t ulen = strlen(jb64) + 32;
+        const size_t png_cap = 320 * 1024;
+        uint8_t *png = (uint8_t *)heap_caps_malloc(png_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        size_t plen = 0;
+        if (png && maix_vec3d_export_texture_png(png, png_cap, &plen) && plen > 0) {
+            char *pb64 = base64_encode(png, plen);
+            if (pb64) {
+                size_t ulen = strlen(pb64) + 32;
                 tex_uri = (char *)heap_caps_malloc(ulen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                if (tex_uri) snprintf(tex_uri, ulen, "data:image/jpeg;base64,%s", jb64);
-                free(jb64);
+                if (tex_uri) snprintf(tex_uri, ulen, "data:image/png;base64,%s", pb64);
+                free(pb64);
             }
         }
-        free(jpg);
+        free(png);
     }
 
     bool use_tris = (tc > 0);
@@ -1714,8 +1709,10 @@ char *maix_vec3d_export_gltf_json(void)
     if (tex_uri) {
         cJSON *mats = cJSON_AddArrayToObject(root, "materials");
         cJSON *mat = cJSON_CreateObject();
-        cJSON_AddStringToObject(mat, "name", "GaussianTriAtlas");
+        cJSON_AddStringToObject(mat, "name", "CutoutTriAtlas");
         cJSON_AddBoolToObject(mat, "doubleSided", true);
+        cJSON_AddStringToObject(mat, "alphaMode", "MASK");
+        cJSON_AddNumberToObject(mat, "alphaCutoff", 0.5);
         cJSON *pbr = cJSON_AddObjectToObject(mat, "pbrMetallicRoughness");
         cJSON *bct = cJSON_AddObjectToObject(pbr, "baseColorTexture");
         cJSON_AddNumberToObject(bct, "index", 0);
@@ -1730,7 +1727,7 @@ char *maix_vec3d_export_gltf_json(void)
 
         cJSON *imgs = cJSON_AddArrayToObject(root, "images");
         cJSON *im = cJSON_CreateObject();
-        cJSON_AddStringToObject(im, "mimeType", "image/jpeg");
+        cJSON_AddStringToObject(im, "mimeType", "image/png");
         cJSON_AddStringToObject(im, "uri", tex_uri);
         cJSON_AddItemToArray(imgs, im);
         free(tex_uri);
@@ -1793,26 +1790,27 @@ esp_err_t maix_vec3d_save_files(char *out_path, size_t out_path_cap)
     if (maix_hw_sd_mounted()) {
         snprintf(p_three, sizeof(p_three), "%s/models/vec3d_%04lu.three.json", MAIX_SD_ROOT, (unsigned long)s_save_idx);
         snprintf(p_gltf,  sizeof(p_gltf),  "%s/models/vec3d_%04lu.gltf",       MAIX_SD_ROOT, (unsigned long)s_save_idx);
-        snprintf(p_tex,   sizeof(p_tex),   "%s/models/vec3d_%04lu_tex.jpg",    MAIX_SD_ROOT, (unsigned long)s_save_idx);
+        snprintf(p_tex,   sizeof(p_tex),   "%s/models/vec3d_%04lu_tex.png",    MAIX_SD_ROOT, (unsigned long)s_save_idx);
     } else {
         snprintf(p_three, sizeof(p_three), "%s/vec3d_%04lu.three.json", MAIX_SPIFFS_ROOT, (unsigned long)s_save_idx);
         snprintf(p_gltf,  sizeof(p_gltf),  "%s/vec3d_%04lu.gltf",       MAIX_SPIFFS_ROOT, (unsigned long)s_save_idx);
-        snprintf(p_tex,   sizeof(p_tex),   "%s/vec3d_%04lu_tex.jpg",    MAIX_SPIFFS_ROOT, (unsigned long)s_save_idx);
+        snprintf(p_tex,   sizeof(p_tex),   "%s/vec3d_%04lu_tex.png",    MAIX_SPIFFS_ROOT, (unsigned long)s_save_idx);
     }
 
     bool ok = false;
-    /* 1. Save cut-out 8-neighbor Gaussian triangle texture atlas as JPEG */
-    uint8_t *jpg = (uint8_t *)heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    size_t jlen = 0;
-    if (jpg && maix_vec3d_export_texture_jpeg(jpg, 96 * 1024, &jlen) && jlen > 0) {
+    /* 1. Save raw cut-out RGBA triangle texture atlas as PNG */
+    const size_t png_cap = 320 * 1024;
+    uint8_t *png = (uint8_t *)heap_caps_malloc(png_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t plen = 0;
+    if (png && maix_vec3d_export_texture_png(png, png_cap, &plen) && plen > 0) {
         FILE *f = fopen(p_tex, "wb");
         if (f) {
-            fwrite(jpg, 1, jlen, f);
+            fwrite(png, 1, plen, f);
             fclose(f);
             ok = true;
         }
     }
-    free(jpg);
+    free(png);
 
     /* 2. Save Three.js BufferGeometry JSON */
     char *jthree = maix_vec3d_export_threejs_json();

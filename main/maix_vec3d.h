@@ -22,7 +22,7 @@ typedef struct {
     bool active;
     uint16_t id;
     float u, v;          /* 2D pixel position in 320x240 image space */
-    float tu, tv;        /* Baked UV pixel coords in 320x240 Gaussian triangle texture atlas */
+    float tu, tv;        /* Baked UV pixel coords in 320x240 triangle texture atlas */
     float vx, vy;        /* Latest tracked optical flow velocity (px/frame) */
     float x, y, z;       /* Reconstructed 3D coordinates (normalized around origin) */
     float depth_conf;    /* 0..1 depth confidence from motion parallax */
@@ -94,8 +94,8 @@ char *maix_vec3d_export_threejs_json(void);
 /* Build heap-allocated self-contained textured glTF 2.0 JSON string (caller must free) */
 char *maix_vec3d_export_gltf_json(void);
 
-/* Encode the cut-out 8-neighbor Gaussian-filtered triangle texture atlas (320x240) to JPEG */
-bool maix_vec3d_export_texture_jpeg(uint8_t *dst, size_t dst_cap, size_t *out_len);
+/* Encode the cut-out triangle texture atlas (320x240 RGBA) to lossless PNG */
+bool maix_vec3d_export_texture_png(uint8_t *dst, size_t dst_cap, size_t *out_len);
 
 #ifdef __cplusplus
 }

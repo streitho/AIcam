@@ -30,6 +30,8 @@ typedef struct {
     uint32_t exposure_us;       /* Current exposure time in microseconds */
     bool exp_manual;            /* true = manual shutter, false = auto-evaluated/AE */
     bool exp_evaluating;        /* true while auto optimum evaluation is running */
+    uint16_t iso;               /* Current ISO equivalent (100..3200; 0 = unknown) */
+    bool iso_manual;            /* true = manual OV2710 AGC gain, false = AUTO AGC */
     maix_cam_sr_mode_t sr_mode; /* 0=OFF, 1=FAST, 2=HQ */
     bool xor_contrast;          /* Neighbor-pixel XOR contrast enhancement */
     bool hflip;
@@ -54,6 +56,13 @@ void maix_cam_exposure_auto_eval(void); /* Evaluate scene & lock optimal exposur
 uint32_t maix_cam_get_exposure_us(void);
 bool maix_cam_is_exposure_evaluating(void);
 void maix_cam_format_exposure(uint32_t us, char *out, size_t out_cap);
+
+/* Hardware analog gain / ISO control on OV2710 (AUTO, 100, 200, 400, 800, 1600, 3200) */
+void maix_cam_iso_step(int delta);       /* +1 = higher ISO, -1 = lower ISO / AUTO */
+void maix_cam_set_iso(uint16_t iso);     /* 0 = AUTO, or 100..3200 */
+uint16_t maix_cam_get_iso(void);
+bool maix_cam_is_iso_manual(void);
+void maix_cam_format_iso(uint16_t iso, bool manual, char *out, size_t out_cap);
 void maix_cam_set_sr_mode(maix_cam_sr_mode_t mode);
 maix_cam_sr_mode_t maix_cam_get_sr_mode(void);
 const char *maix_cam_sr_mode_name(maix_cam_sr_mode_t mode);

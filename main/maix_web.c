@@ -65,7 +65,7 @@ static const char k_vec3d_html[] =
 "<button onclick=\"fetch('/api/vec3d/save',{method:'POST'}).then(r=>r.text()).then(alert)\">Save SD</button>"
 "<a class='btn' href='/api/vec3d/gltf' download='vec3d_model.gltf'>.gltf</a>"
 "<a class='btn' href='/api/vec3d/model' download='vec3d_model.three.json'>.three.json</a>"
-"<a class='btn' href='/api/vec3d/texture.jpg' download='vec3d_tex.jpg'>_tex.jpg</a>"
+"<a class='btn' href='/api/vec3d/texture.png' download='vec3d_tex.png'>_tex.png</a>"
 "<a class='btn' href='/ide'>IDE</a>"
 "<span id='st'>Loading...</span></div>"
 "<canvas id='c'></canvas><script>"
@@ -90,7 +90,7 @@ static const char k_vec3d_html[] =
 "yaw=(e.alpha-imuBase.a)*1.4;pitch=Math.max(-80,Math.min(80,((e.beta||0)-imuBase.b)*1.2));});"
 "async function poll(){if(!live)return;try{const j=await(await fetch('/api/vec3d/model')).json();"
 "nodes=j.nodes||[];edges=j.edges||[];tris=j.triangles||[];"
-"if(j.hasTexture)texImg.src='/api/vec3d/texture.jpg?t='+Date.now();"
+"if(j.hasTexture)texImg.src='/api/vec3d/texture.png?t='+Date.now();"
 "document.getElementById('st').textContent=`N:${nodes.length} T:${tris.length} Y:${yaw.toFixed(0)} P:${pitch.toFixed(0)}`;"
 "}catch(e){}}"
 "function proj(x,y,z,cx,cy,cz,cyw,syw,cp,sp){"
@@ -169,6 +169,11 @@ static const char k_index_html[] =
 "<button class='pri' onclick='snap()'>Snapshot</button>"
 "<button onclick='recToggle()'>Rec Toggle</button>"
 "<button onclick='ledToggle()'>Fill LED</button>"
+"<select id='isoSel' onchange='setIso(this.value)'>"
+"<option value='auto'>ISO Auto</option><option value='100'>ISO 100</option>"
+"<option value='200'>ISO 200</option><option value='400'>ISO 400</option>"
+"<option value='800'>ISO 800</option><option value='1600'>ISO 1600</option>"
+"<option value='3200'>ISO 3200</option></select>"
 "<a id='dl' href='/snapshot.jpg' target='_blank' style='color:#38bdf8;font-size:12px'>Open JPG</a>"
 "</div>"
 "<div class='row'>"
@@ -213,7 +218,8 @@ static const char k_index_html[] =
 "async function api(u,m='GET',b=null){const r=await fetch(u,{method:m,body:b});return r.text();}"
 "async function refresh(){try{"
 "const s=JSON.parse(await api('/api/status'));"
-"$('hud').textContent=`App:${s.app} | ${s.fps.toFixed(1)}fps | Bat:${s.bat_mv}mV | PSRAM:${Math.round(s.psram/1024)}KB | IP:${s.ip} | SD:${s.sd?'OK':'SPIFFS'} | LED:${s.led?'ON':'OFF'}`;"
+"$('hud').textContent=`App:${s.app} | ${s.fps.toFixed(1)}fps | ISO:${s.iso_manual?s.iso:'AUTO('+s.iso+')'} | Bat:${s.bat_mv}mV | PSRAM:${Math.round(s.psram/1024)}KB | IP:${s.ip} | LED:${s.led?'ON':'OFF'}`;"
+"const isel=$('isoSel');if(isel&&document.activeElement!==isel)isel.value=s.iso_manual?String(s.iso):'auto';"
 "const c=await api('/api/console');if(c&&c!==$('con').textContent){$('con').textContent=c;$('con').scrollTop=$('con').scrollHeight;}"
 "}catch(e){}}"
 "async function refreshFiles(){try{"
@@ -228,6 +234,7 @@ static const char k_index_html[] =
 "async function snap(){alert(await api('/api/photo','POST',''));}"
 "async function recToggle(){alert(await api('/api/record','POST',''));}"
 "async function ledToggle(){await api('/api/led','POST','toggle');}"
+"async function setIso(v){await api('/api/iso','POST',v);refresh();}"
 "async function wifiConnect(){const j=JSON.stringify({ssid:$('ssid').value,pass:$('pass').value});alert(await api('/api/wifi/connect','POST',j));}"
 "async function refreshBle(){try{const b=JSON.parse(await api('/api/ble/status'));"
 "let tags=[];if(b.has_pacs||b.has_ascs)tags.push('LEA');if(b.has_vcs)tags.push('VCS');if(b.battery_pct>=0)tags.push('Bat:'+b.battery_pct+'%');if(b.vcs_volume>=0)tags.push('Vol:'+Math.round(b.vcs_volume*100/255)+'%');"
@@ -304,6 +311,8 @@ static esp_err_t h_status(httpd_req_t *req)
     char exp_str[16];
     maix_cam_format_exposure(cst.exposure_us, exp_str, sizeof(exp_str));
     cJSON_AddStringToObject(root, "exposure", exp_str);
+    cJSON_AddNumberToObject(root, "iso", cst.iso ? cst.iso : 100);
+    cJSON_AddBoolToObject(root, "iso_manual", cst.iso_manual);
     cJSON_AddStringToObject(root, "sr_mode", maix_cam_sr_mode_name(cst.sr_mode));
     cJSON_AddBoolToObject(root, "xor_contrast", cst.xor_contrast);
     cJSON_AddBoolToObject(root, "recording", cst.recording);
@@ -390,6 +399,26 @@ static esp_err_t h_led(httpd_req_t *req)
     if (pct >= 0) maix_hw_set_led_pct(pct);
     char resp[16];
     snprintf(resp, sizeof(resp), "%d%%", maix_hw_get_led_pct());
+    return httpd_resp_sendstr(req, resp);
+}
+
+static esp_err_t h_iso(httpd_req_t *req)
+{
+    char *b = read_req_body(req, 32);
+    if (!b) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad iso");
+    if (strcmp(b, "auto") == 0 || strcmp(b, "0") == 0) {
+        maix_cam_set_iso(0);
+    } else if (strcmp(b, "up") == 0) {
+        maix_cam_iso_step(+1);
+    } else if (strcmp(b, "down") == 0) {
+        maix_cam_iso_step(-1);
+    } else {
+        int v = atoi(b);
+        if (v >= 100) maix_cam_set_iso((uint16_t)v);
+    }
+    free(b);
+    char resp[24];
+    maix_cam_format_iso(maix_cam_get_iso(), maix_cam_is_iso_manual(), resp, sizeof(resp));
     return httpd_resp_sendstr(req, resp);
 }
 
@@ -695,14 +724,15 @@ static esp_err_t h_vec3d_reset(httpd_req_t *req)
 
 static esp_err_t h_vec3d_tex(httpd_req_t *req)
 {
-    uint8_t *buf = (uint8_t *)heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t cap = 320 * 1024;
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) return httpd_resp_send_500(req);
     size_t len = 0;
-    if (!maix_vec3d_export_texture_jpeg(buf, 96 * 1024, &len) || len == 0) {
+    if (!maix_vec3d_export_texture_png(buf, cap, &len) || len == 0) {
         free(buf);
         return httpd_resp_send_404(req);
     }
-    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_type(req, "image/png");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     esp_err_t err = httpd_resp_send(req, (const char *)buf, (ssize_t)len);
     free(buf);
@@ -764,6 +794,7 @@ esp_err_t maix_web_start(void)
         {"/api/stop",         HTTP_POST, h_stop,         NULL},
         {"/api/app",          HTTP_POST, h_app,          NULL},
         {"/api/led",          HTTP_POST, h_led,          NULL},
+        {"/api/iso",          HTTP_POST, h_iso,          NULL},
         {"/api/photo",        HTTP_POST, h_photo,        NULL},
         {"/api/record",       HTTP_POST, h_record,       NULL},
         {"/snapshot.jpg",     HTTP_GET,  h_snapshot,     NULL},
@@ -779,7 +810,7 @@ esp_err_t maix_web_start(void)
         {"/3d",                 HTTP_GET,  h_vec3d_page,     NULL},
         {"/api/vec3d/model",       HTTP_GET,  h_vec3d_model,    NULL},
         {"/api/vec3d/gltf",        HTTP_GET,  h_vec3d_gltf,     NULL},
-        {"/api/vec3d/texture.jpg", HTTP_GET,  h_vec3d_tex,      NULL},
+        {"/api/vec3d/texture.png", HTTP_GET,  h_vec3d_tex,      NULL},
         {"/api/vec3d/save",        HTTP_POST, h_vec3d_save,     NULL},
         {"/api/vec3d/reset",       HTTP_POST, h_vec3d_reset,    NULL},
     };

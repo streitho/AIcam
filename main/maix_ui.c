@@ -29,7 +29,13 @@ static lv_indev_t *s_indev_enc = NULL; /* Top rotary wheel (GPIO 48/47 + press G
 static lv_indev_t *s_indev_btn = NULL; /* 3 side buttons next to display (GPIO 3/4/5) */
 static volatile maix_app_id_t s_cur_app = MAIX_APP_LAUNCHER;
 static volatile int s_sub_mode = 0; /* Preset/submode toggled via encoder inside apps */
-static volatile bool s_cam_wheel_exp_mode = false; /* false=Zoom, true=Exposure (Belichtungszeit) */
+typedef enum {
+    CAM_WHEEL_ZOOM = 0,
+    CAM_WHEEL_EXP  = 1,
+    CAM_WHEEL_ISO  = 2,
+    CAM_WHEEL_COUNT
+} cam_wheel_mode_t;
+static volatile cam_wheel_mode_t s_cam_wheel_mode = CAM_WHEEL_ZOOM;
 static int s_enc_click_cnt = 0;
 static int64_t s_enc_last_click_us = 0;
 static bool s_was_exp_eval = false;
@@ -243,10 +249,17 @@ static void on_live_key(lv_event_t *e)
                 s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
             }
         } else {
-            /* Top wheel rotation (GPIO 48/47): Zoom (state 1) or Belichtungszeit/Exposure (state 2) */
-            if (s_cam_wheel_exp_mode) {
+            /* Top wheel rotation (GPIO 48/47): Zoom -> Exposure -> ISO */
+            if (s_cam_wheel_mode == CAM_WHEEL_EXP) {
                 if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_exposure_step(+1);
                 else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_exposure_step(-1);
+            } else if (s_cam_wheel_mode == CAM_WHEEL_ISO) {
+                if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_iso_step(+1);
+                else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_iso_step(-1);
+                char ib[16];
+                maix_cam_format_iso(maix_cam_get_iso(), maix_cam_is_iso_manual(), ib, sizeof(ib));
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "ISO: %s", ib);
+                s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
             } else {
                 if (key == LV_KEY_RIGHT || key == LV_KEY_UP) maix_cam_zoom_step(+1);
                 else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) maix_cam_zoom_step(-1);
@@ -701,11 +714,14 @@ static void ui_timer_cb(lv_timer_t *t)
             }
             s_cam_toast_until_us = esp_timer_get_time() + 1500000LL;
         } else if (cnt == 2) {
-            s_cam_wheel_exp_mode = !s_cam_wheel_exp_mode;
-            char eb[16];
+            s_cam_wheel_mode = (cam_wheel_mode_t)(((int)s_cam_wheel_mode + 1) % CAM_WHEEL_COUNT);
+            char eb[16], ib[16];
             maix_cam_format_exposure(maix_cam_get_exposure_us(), eb, sizeof(eb));
-            if (s_cam_wheel_exp_mode) {
+            maix_cam_format_iso(maix_cam_get_iso(), maix_cam_is_iso_manual(), ib, sizeof(ib));
+            if (s_cam_wheel_mode == CAM_WHEEL_EXP) {
                 snprintf(s_cam_toast, sizeof(s_cam_toast), "Wheel: Exposure (%s)", eb);
+            } else if (s_cam_wheel_mode == CAM_WHEEL_ISO) {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Wheel: ISO (%s)", ib);
             } else {
                 snprintf(s_cam_toast, sizeof(s_cam_toast), "Wheel: Zoom (%.2fx)", maix_cam_get_zoom());
             }
@@ -879,25 +895,33 @@ static void vision_worker_task(void *arg)
             } else {
                 int lpct = maix_hw_get_led_pct();
                 float z = maix_cam_get_zoom();
-                char zbuf[12], ebuf[16];
+                char zbuf[12], ebuf[16], ibuf[12];
                 snprintf(zbuf, sizeof(zbuf), z >= 10.0f ? "%.1fx" : "%.2fx", z);
                 if (maix_cam_is_exposure_evaluating()) {
                     snprintf(ebuf, sizeof(ebuf), "EVAL");
                 } else {
                     maix_cam_format_exposure(maix_cam_get_exposure_us(), ebuf, sizeof(ebuf));
                 }
-                if (s_cam_wheel_exp_mode) {
+                if (maix_cam_is_iso_manual()) {
+                    snprintf(ibuf, sizeof(ibuf), "I:%u", (unsigned)maix_cam_get_iso());
+                } else {
+                    snprintf(ibuf, sizeof(ibuf), "I:A");
+                }
+                if (s_cam_wheel_mode == CAM_WHEEL_EXP) {
                     snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
-                             "%s [%s] %sL:%d%% %s",
-                             zbuf, ebuf,
-                             maix_cam_get_xor_contrast() ? "X " : "",
-                             lpct, maix_cam_sr_mode_name(maix_cam_get_sr_mode()));
+                             "%s [%s] %s %sL:%d%%",
+                             zbuf, ebuf, ibuf,
+                             maix_cam_get_xor_contrast() ? "X " : "", lpct);
+                } else if (s_cam_wheel_mode == CAM_WHEEL_ISO) {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                             "%s %s [%s] %sL:%d%%",
+                             zbuf, ebuf, ibuf,
+                             maix_cam_get_xor_contrast() ? "X " : "", lpct);
                 } else {
                     snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
-                             "[%s] %s %sL:%d%% %s",
-                             zbuf, ebuf,
-                             maix_cam_get_xor_contrast() ? "X " : "",
-                             lpct, maix_cam_sr_mode_name(maix_cam_get_sr_mode()));
+                             "[%s] %s %s %sL:%d%%",
+                             zbuf, ebuf, ibuf,
+                             maix_cam_get_xor_contrast() ? "X " : "", lpct);
                 }
             }
         } else if (app == MAIX_APP_FACE_AI) {
