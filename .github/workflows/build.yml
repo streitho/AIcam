@@ -25,6 +25,7 @@ jobs:
             idf556-p4-
 
       - name: Build ESP32-P4-EYE firmware
+        shell: bash
         run: |
           source /opt/esp/idf/export.sh
           export IDF_CCACHE_ENABLE=1
