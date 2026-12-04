@@ -309,17 +309,137 @@ static bool fn_find_qrcodes(int argc, py_StackRef argv)
     return true;
 }
 
+static maix_tinyml_task_t parse_task_str(const char *s)
+{
+    if (!s || !s[0]) return MAIX_TINYML_TASK_AUTO;
+    if (strcmp(s, "classify") == 0 || strcmp(s, "classifier") == 0) return MAIX_TINYML_TASK_CLASSIFY;
+    if (strcmp(s, "detect") == 0 || strcmp(s, "detector") == 0) return MAIX_TINYML_TASK_DETECT;
+    if (strcmp(s, "raw") == 0 || strcmp(s, "tensor") == 0) return MAIX_TINYML_TASK_RAW;
+    return MAIX_TINYML_TASK_AUTO;
+}
+
+static bool fn_ai_load(int argc, py_StackRef argv)
+{
+    if (argc < 1) return TypeError("ai_load(spec[, task])");
+    const char *spec = py_tostr(py_arg(0));
+    const char *task_s = (argc >= 2 && !py_isnone(py_arg(1))) ? py_tostr(py_arg(1)) : "auto";
+    bool ok = maix_tinyml_load(spec, parse_task_str(task_s));
+    py_newbool(py_retval(), ok);
+    return true;
+}
+
+static bool fn_ai_unload(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_tinyml_unload();
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_ai_set_norm(int argc, py_StackRef argv)
+{
+    if (argc < 2) return TypeError("ai_set_norm(mean, scale[, bgr])");
+    py_Ref ml = py_arg(0);
+    py_Ref sl = py_arg(1);
+    bool bgr = (argc >= 3) ? py_tobool(py_arg(2)) : false;
+    if (py_isnone(ml) || py_isnone(sl)) {
+        maix_tinyml_set_norm(NULL, NULL, bgr);
+        py_newnone(py_retval());
+        return true;
+    }
+    float mean[3] = {0.0f, 0.0f, 0.0f};
+    float scale[3] = {1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f};
+    if (py_islist(ml) && py_list_len(ml) >= 1) {
+        int n = py_list_len(ml);
+        for (int i = 0; i < 3; i++) {
+            py_f64 v = 0.0;
+            py_castfloat(py_list_getitem(ml, i < n ? i : n - 1), &v);
+            mean[i] = (float)v;
+        }
+    }
+    if (py_islist(sl) && py_list_len(sl) >= 1) {
+        int n = py_list_len(sl);
+        for (int i = 0; i < 3; i++) {
+            py_f64 v = 1.0;
+            py_castfloat(py_list_getitem(sl, i < n ? i : n - 1), &v);
+            scale[i] = (float)v;
+        }
+    }
+    maix_tinyml_set_norm(mean, scale, bgr);
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_ai_list(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_tinyml_entry_t entries[24];
+    int n = maix_tinyml_list_models(entries, 24);
+    py_newlist(py_retval());
+    for (int i = 0; i < n; i++) {
+        py_newdict(py_r0());
+        py_newstr(py_r1(), entries[i].name); py_dict_setitem_by_str(py_r0(), "name", py_r1());
+        py_newstr(py_r1(), entries[i].path); py_dict_setitem_by_str(py_r0(), "path", py_r1());
+        py_newstr(py_r1(), maix_tinyml_backend_name(entries[i].backend)); py_dict_setitem_by_str(py_r0(), "backend", py_r1());
+        py_newstr(py_r1(), maix_tinyml_task_name(entries[i].task)); py_dict_setitem_by_str(py_r0(), "task", py_r1());
+        py_newint(py_r1(), (py_i64)entries[i].size_kb); py_dict_setitem_by_str(py_r0(), "size_kb", py_r1());
+        py_list_append(py_retval(), py_r0());
+    }
+    return true;
+}
+
+static bool fn_ai_info(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_tinyml_status_t st;
+    maix_tinyml_get_status(&st);
+
+    py_newdict(py_retval());
+    py_newbool(py_r0(), st.loaded); py_dict_setitem_by_str(py_retval(), "loaded", py_r0());
+    py_newstr(py_r0(), st.name); py_dict_setitem_by_str(py_retval(), "name", py_r0());
+    py_newstr(py_r0(), st.path); py_dict_setitem_by_str(py_retval(), "path", py_r0());
+    py_newstr(py_r0(), maix_tinyml_backend_name(st.backend)); py_dict_setitem_by_str(py_retval(), "backend", py_r0());
+    py_newstr(py_r0(), maix_tinyml_task_name(st.task)); py_dict_setitem_by_str(py_retval(), "task", py_r0());
+    py_newstr(py_r0(), maix_tensor_dtype_name(st.input.dtype)); py_dict_setitem_by_str(py_retval(), "in_dtype", py_r0());
+    py_newstr(py_r0(), maix_tensor_dtype_name(st.output.dtype)); py_dict_setitem_by_str(py_retval(), "out_dtype", py_r0());
+    py_newint(py_r0(), st.num_labels); py_dict_setitem_by_str(py_retval(), "num_labels", py_r0());
+    py_newfloat(py_r0(), st.last_ms); py_dict_setitem_by_str(py_retval(), "last_ms", py_r0());
+    py_newstr(py_r0(), st.error); py_dict_setitem_by_str(py_retval(), "error", py_r0());
+
+    py_newlist(py_r0());
+    for (int i = 0; i < st.input.ndims; i++) {
+        py_newint(py_r1(), st.input.dims[i]);
+        py_list_append(py_r0(), py_r1());
+    }
+    py_dict_setitem_by_str(py_retval(), "in_shape", py_r0());
+
+    py_newlist(py_r0());
+    for (int i = 0; i < st.output.ndims; i++) {
+        py_newint(py_r1(), st.output.dims[i]);
+        py_list_append(py_r0(), py_r1());
+    }
+    py_dict_setitem_by_str(py_retval(), "out_shape", py_r0());
+    return true;
+}
+
 static bool fn_ai_detect(int argc, py_StackRef argv)
 {
-    PY_CHECK_ARGC(2);
+    if (argc < 2) return TypeError("ai_detect(spec, conf_th[, iou_th])");
     const char *spec = py_tostr(py_arg(0));
     py_f64 conf = 0.5;
     if (!py_castfloat(py_arg(1), &conf)) return false;
+    py_f64 iou = 0.45;
+    if (argc >= 3) py_castfloat(py_arg(2), &iou);
 
-    maix_ai_model_t model = maix_ai_resolve_model(spec);
-    maix_ai_det_t dets[12];
+    maix_ai_det_t dets[16];
     float ms = 0.0f;
-    int nd = maix_ai_detect(model, s_py_fb, MAIX_CAM_W, MAIX_CAM_H, (float)conf, dets, 12, &ms);
+    int nd = 0;
+    maix_ai_model_t resolved = maix_ai_resolve_model(spec);
+    if (resolved == MAIX_AI_MODEL_CUSTOM) {
+        nd = maix_tinyml_detect_spec(spec, s_py_fb, MAIX_CAM_W, MAIX_CAM_H, (float)conf, (float)iou, dets, 16, &ms);
+    } else {
+        nd = maix_ai_detect(resolved, s_py_fb, MAIX_CAM_W, MAIX_CAM_H, (float)conf, dets, 16, &ms);
+    }
 
     py_newlist(py_retval());
     for (int i = 0; i < nd; i++) {
@@ -339,6 +459,75 @@ static bool fn_ai_detect(int argc, py_StackRef argv)
         py_list_append(py_r0(), py_r1());
         py_list_append(py_retval(), py_r0());
     }
+    return true;
+}
+
+static bool fn_ai_classify(int argc, py_StackRef argv)
+{
+    if (argc < 1) return TypeError("ai_classify(spec[, top_k])");
+    const char *spec = py_tostr(py_arg(0));
+    int top_k = (argc >= 2) ? (int)py_toint(py_arg(1)) : 5;
+    if (top_k < 1) top_k = 1;
+    if (top_k > 10) top_k = 10;
+
+    maix_cls_result_t cls[10];
+    float ms = 0.0f;
+    int nc = maix_tinyml_classify_spec(spec, s_py_fb, MAIX_CAM_W, MAIX_CAM_H, cls, top_k, &ms);
+
+    py_newlist(py_retval());
+    for (int i = 0; i < nc; i++) {
+        py_newlist(py_r0());
+        py_newint(py_r1(), cls[i].class_id); py_list_append(py_r0(), py_r1());
+        py_newfloat(py_r1(), cls[i].score);  py_list_append(py_r0(), py_r1());
+        py_newstr(py_r1(), cls[i].label);    py_list_append(py_r0(), py_r1());
+        py_list_append(py_retval(), py_r0());
+    }
+    return true;
+}
+
+static bool fn_ai_infer(int argc, py_StackRef argv)
+{
+    py_Ref in_arg = (argc >= 1) ? py_arg(0) : NULL;
+    int out_idx = (argc >= 2) ? (int)py_toint(py_arg(1)) : 0;
+
+    float *in_buf = NULL;
+    int in_len = 0;
+    if (in_arg && !py_isnone(in_arg) && py_islist(in_arg)) {
+        in_len = py_list_len(in_arg);
+        if (in_len > 0) {
+            if (in_len > 65536) in_len = 65536;
+            in_buf = (float *)heap_caps_malloc((size_t)in_len * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!in_buf) {
+                py_newlist(py_retval());
+                return true;
+            }
+            for (int i = 0; i < in_len; i++) {
+                py_f64 v = 0.0;
+                py_castfloat(py_list_getitem(in_arg, i), &v);
+                in_buf[i] = (float)v;
+            }
+        }
+    }
+
+    const int max_out = 4096;
+    float *out_buf = (float *)heap_caps_malloc((size_t)max_out * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out_buf) {
+        if (in_buf) heap_caps_free(in_buf);
+        py_newlist(py_retval());
+        return true;
+    }
+
+    float ms = 0.0f;
+    int n_out = maix_tinyml_infer_raw(in_buf, in_len, in_buf ? NULL : s_py_fb, MAIX_CAM_W, MAIX_CAM_H,
+                                      out_idx, out_buf, max_out, &ms);
+    if (in_buf) heap_caps_free(in_buf);
+
+    py_newlist(py_retval());
+    for (int i = 0; i < n_out; i++) {
+        py_newfloat(py_r0(), out_buf[i]);
+        py_list_append(py_retval(), py_r0());
+    }
+    heap_caps_free(out_buf);
     return true;
 }
 
@@ -921,19 +1110,65 @@ static const char *k_maix_bootstrap_py =
     "        self.x, self.y, self.w, self.h = row[0], row[1], row[2], row[3]\n"
     "        self.class_id, self.score, self.label, self.points = row[4], row[5], row[6], row[7]\n"
     "\n"
+    "class _ClsObj:\n"
+    "    def __init__(self, row):\n"
+    "        self.class_id, self.score, self.label = row[0], row[1], row[2]\n"
+    "    def __getitem__(self, i):\n"
+    "        return (self.class_id, self.score, self.label)[i]\n"
+    "\n"
     "class _Detector:\n"
-    "    def __init__(self, model='face'):\n"
+    "    def __init__(self, model='face', mean=None, scale=None, bgr=False):\n"
     "        self.model = str(model)\n"
-    "        self.labels = ['face'] if 'face' in self.model.lower() else ['person']\n"
+    "        ml = self.model.lower()\n"
+    "        if ml.endswith('.espdl') or ml.endswith('.tflite') or ml.endswith('.mud'):\n"
+    "            _maix.ai_load(self.model, 'detect')\n"
+    "            if mean is not None and scale is not None:\n"
+    "                _maix.ai_set_norm(list(mean), list(scale), bool(bgr))\n"
+    "        self.labels = ['face'] if 'face' in ml else ['person']\n"
     "    def detect(self, img=None, conf_th=0.5, iou_th=0.45):\n"
-    "        rows = _maix.ai_detect(self.model, float(conf_th))\n"
+    "        rows = _maix.ai_detect(self.model, float(conf_th), float(iou_th))\n"
     "        return [_DetObj(r) for r in rows]\n"
+    "    def info(self): return _maix.ai_info()\n"
+    "\n"
+    "class _Classifier:\n"
+    "    def __init__(self, model, mean=None, scale=None, bgr=False):\n"
+    "        self.model = str(model)\n"
+    "        _maix.ai_load(self.model, 'classify')\n"
+    "        if mean is not None and scale is not None:\n"
+    "            _maix.ai_set_norm(list(mean), list(scale), bool(bgr))\n"
+    "    def classify(self, img=None, top_k=5):\n"
+    "        rows = _maix.ai_classify(self.model, int(top_k))\n"
+    "        return [_ClsObj(r) for r in rows]\n"
+    "    def info(self): return _maix.ai_info()\n"
+    "\n"
+    "class _TinyMLModel:\n"
+    "    def __init__(self, model, task='auto', mean=None, scale=None, bgr=False):\n"
+    "        self.model = str(model)\n"
+    "        self.loaded = _maix.ai_load(self.model, str(task))\n"
+    "        if mean is not None and scale is not None:\n"
+    "            _maix.ai_set_norm(list(mean), list(scale), bool(bgr))\n"
+    "    def set_norm(self, mean, scale, bgr=False):\n"
+    "        _maix.ai_set_norm(list(mean) if mean is not None else None, list(scale) if scale is not None else None, bool(bgr))\n"
+    "    def info(self): return _maix.ai_info()\n"
+    "    def infer(self, inputs=None, out_idx=0):\n"
+    "        return _maix.ai_infer(list(inputs) if inputs is not None else None, int(out_idx))\n"
+    "    def classify(self, img=None, top_k=5):\n"
+    "        return [_ClsObj(r) for r in _maix.ai_classify(self.model, int(top_k))]\n"
+    "    def detect(self, img=None, conf_th=0.5, iou_th=0.45):\n"
+    "        return [_DetObj(r) for r in _maix.ai_detect(self.model, float(conf_th), float(iou_th))]\n"
+    "    def unload(self): _maix.ai_unload()\n"
     "\n"
     "class _NNMod:\n"
     "    YOLO11 = _Detector\n"
     "    YOLOv8 = _Detector\n"
     "    Retinaface = _Detector\n"
     "    Detect = _Detector\n"
+    "    Classifier = _Classifier\n"
+    "    Model = _TinyMLModel\n"
+    "    TinyML = _TinyMLModel\n"
+    "    def list_models(self): return _maix.ai_list()\n"
+    "    def info(self): return _maix.ai_info()\n"
+    "    def unload(self): _maix.ai_unload()\n"
     "\n"
     "class _CommProto:\n"
     "    def report(self, cmd, body=''):\n"
@@ -1008,7 +1243,14 @@ static void register_maix_modules(void)
     py_bindfunc(m, "find_lines",   fn_find_lines);
     py_bindfunc(m, "find_edges",   fn_find_edges);
     py_bindfunc(m, "find_qrcodes", fn_find_qrcodes);
+    py_bindfunc(m, "ai_load",      fn_ai_load);
+    py_bindfunc(m, "ai_unload",    fn_ai_unload);
+    py_bindfunc(m, "ai_set_norm",  fn_ai_set_norm);
+    py_bindfunc(m, "ai_list",      fn_ai_list);
+    py_bindfunc(m, "ai_info",      fn_ai_info);
     py_bindfunc(m, "ai_detect",    fn_ai_detect);
+    py_bindfunc(m, "ai_classify",  fn_ai_classify);
+    py_bindfunc(m, "ai_infer",     fn_ai_infer);
     py_bindfunc(m, "img_save",     fn_img_save);
     py_bindfunc(m, "comm_report",  fn_comm_report);
     py_bindfunc(m, "need_exit",    fn_need_exit);

@@ -1,4 +1,5 @@
 #include "maix_hw.h"
+#include "maix_usb.h"
 
 #include <errno.h>
 #include <math.h>
@@ -144,17 +145,14 @@ esp_err_t maix_hw_init(lv_display_t **out_disp)
         ESP_LOGW(TAG, "SPIFFS mount failed");
     }
 
-    /* Mount microSD card if inserted */
-    bsp_feature_enable(BSP_FEATURE_SD, true);
-    if (bsp_sdcard_mount() == ESP_OK) {
-        s_sd_mounted = true;
-        mkdir_p(MAIX_SD_ROOT "/scripts");
-        mkdir_p(MAIX_SD_ROOT "/models");
-        mkdir_p(MAIX_SD_ROOT "/captures");
-        mkdir_p(MAIX_SD_ROOT "/recordings");
-        ESP_LOGI(TAG, "microSD mounted at %s", MAIX_SD_ROOT);
+    /* Initialize USB 2.0 High-Speed Data port (CDC-NCM USB-LAN + Dual-LUN MSC P4/SD Drives)
+     * and mount /p4disk and /sdcard locally for P4 apps */
+    maix_usb_init();
+    s_sd_mounted = maix_usb_is_sd_local();
+    if (s_sd_mounted) {
+        ESP_LOGI(TAG, "microSD mounted at %s (USB MSC LUN 1 ready)", MAIX_SD_ROOT);
     } else {
-        ESP_LOGW(TAG, "microSD not inserted or mount failed (using SPIFFS)");
+        ESP_LOGW(TAG, "microSD not inserted or mount failed (using /p4disk & SPIFFS)");
     }
 
     /* Enable LCD + Camera power rail and start LVGL 9 + ST7789 + Encoder + Nav buttons */
@@ -206,9 +204,14 @@ esp_err_t maix_hw_init(lv_display_t **out_disp)
     return ESP_OK;
 }
 
-bool maix_hw_sd_mounted(void) { return s_sd_mounted; }
+bool maix_hw_sd_mounted(void) { return maix_usb_is_sd_local(); }
 bool maix_hw_spiffs_mounted(void) { return s_spiffs_mounted; }
-const char *maix_hw_storage_root(void) { return s_sd_mounted ? MAIX_SD_ROOT : MAIX_SPIFFS_ROOT; }
+const char *maix_hw_storage_root(void)
+{
+    if (maix_usb_is_sd_local()) return MAIX_SD_ROOT;
+    if (maix_usb_is_p4_local()) return MAIX_P4_DISK_ROOT;
+    return MAIX_SPIFFS_ROOT;
+}
 
 esp_err_t maix_hw_set_brightness(int percent)
 {
@@ -434,16 +437,45 @@ void maix_hw_seed_default_scripts(void)
         "    img.draw_string(6, 6, f'Lines:{len(lines)} {time.fps():.1f}fps', image.COLOR_WHITE)\n"
         "    disp.show(img)\n";
 
+    static const char *k_tinyml =
+        "from maix import camera, display, image, nn, app, time\n"
+        "\n"
+        "cam = camera.Camera(320, 240)\n"
+        "disp = display.Display()\n"
+        "models = nn.list_models()\n"
+        "print('Available TinyML models:', models)\n"
+        "# Pick first custom .espdl/.tflite/.mud model if present, else built-in face\n"
+        "path = models[2]['path'] if len(models) > 2 else 'face'\n"
+        "mdl = nn.Model(path)\n"
+        "info = mdl.info()\n"
+        "print('Loaded:', info)\n"
+        "while not app.need_exit():\n"
+        "    img = cam.read()\n"
+        "    if info['task'] == 'classify':\n"
+        "        res = mdl.classify(img, top_k=3)\n"
+        "        for i, c in enumerate(res):\n"
+        "            img.draw_string(6, 6 + i * 14, f'{c.label}: {c.score*100:.0f}%', image.COLOR_GREEN if i == 0 else image.COLOR_WHITE)\n"
+        "    elif info['task'] == 'detect':\n"
+        "        for o in mdl.detect(img, conf_th=0.45):\n"
+        "            img.draw_rect(o.x, o.y, o.w, o.h, image.COLOR_GREEN, 2)\n"
+        "            img.draw_string(o.x, max(0, o.y - 12), f'{o.label} {o.score:.2f}', image.COLOR_GREEN)\n"
+        "    else:\n"
+        "        out = mdl.infer(None)\n"
+        "        img.draw_string(6, 6, f'RAW[{len(out)}] {out[:3]}', image.COLOR_CYAN)\n"
+        "    disp.show(img)\n";
+
     if (s_spiffs_mounted) {
         write_if_missing(MAIX_SPIFFS_ROOT "/hello_vision.py", k_hello);
         write_if_missing(MAIX_SPIFFS_ROOT "/face_ai_demo.py", k_face);
         write_if_missing(MAIX_SPIFFS_ROOT "/color_blobs.py", k_blobs);
         write_if_missing(MAIX_SPIFFS_ROOT "/line_follower.py", k_line);
+        write_if_missing(MAIX_SPIFFS_ROOT "/tinyml_demo.py", k_tinyml);
     }
     if (s_sd_mounted) {
         write_if_missing(MAIX_SD_ROOT "/scripts/hello_vision.py", k_hello);
         write_if_missing(MAIX_SD_ROOT "/scripts/face_ai_demo.py", k_face);
         write_if_missing(MAIX_SD_ROOT "/scripts/color_blobs.py", k_blobs);
         write_if_missing(MAIX_SD_ROOT "/scripts/line_follower.py", k_line);
+        write_if_missing(MAIX_SD_ROOT "/scripts/tinyml_demo.py", k_tinyml);
     }
 }

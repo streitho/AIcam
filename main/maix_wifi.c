@@ -1,6 +1,7 @@
 #include "maix_wifi.h"
 #include "maix_ble.h"
 #include "maix_hw.h"
+#include "maix_usb.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -185,8 +186,10 @@ void maix_wifi_get_status(maix_wifi_status_t *out)
 
 const char *maix_wifi_best_ip(void)
 {
+    if (maix_usb_is_lan_up()) return MAIX_USB_LAN_IP;
     if (s_st.sta_connected && s_st.sta_ip[0]) return s_st.sta_ip;
     if (s_st.ap_active) return s_st.ap_ip;
+    if (maix_usb_is_lan_enabled()) return MAIX_USB_LAN_IP;
     return "0.0.0.0";
 }
 

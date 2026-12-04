@@ -1,4 +1,5 @@
 #include "maix_web.h"
+#include "maix_ai.h"
 #include "maix_ble.h"
 #include "maix_camera.h"
 #include "maix_comm.h"
@@ -6,6 +7,7 @@
 #include "maix_hw.h"
 #include "maix_py.h"
 #include "maix_ui.h"
+#include "maix_usb.h"
 #include "maix_vec3d.h"
 #include "maix_wifi.h"
 
@@ -158,12 +160,14 @@ static const char k_index_html[] =
 "<button onclick=\"setApp('filters')\">Filters</button>"
 "<button onclick=\"setApp('face')\">Face AI</button>"
 "<button onclick=\"setApp('person')\">Person AI</button>"
+"<button onclick=\"setApp('tinyml')\">TinyML</button>"
 "<button onclick=\"setApp('blobs')\">Blobs</button>"
 "<button onclick=\"setApp('qr')\">QR</button>"
 "<button onclick=\"setApp('line')\">Line/Edge</button>"
 "<button onclick=\"setApp('vec3d')\">3D Vec</button>"
 "<button onclick=\"setApp('audio')\">Mic</button>"
 "<button onclick=\"setApp('ble')\">BLE</button>"
+"<button onclick=\"setApp('network')\">Network</button>"
 "<button onclick=\"setApp('launcher')\">Launcher</button>"
 "<a href='/3d' target='_blank' style='color:#38bdf8;font-size:12px;margin-left:4px'>Open 3D</a>"
 "</div>"
@@ -213,6 +217,13 @@ static const char k_index_html[] =
 "<button onclick='wifiConnect()'>Connect Wi-Fi</button>"
 "</div>"
 "<div class='row' style='border-top:1px solid #24304f;padding-top:8px'>"
+"<b style='font-size:12px;color:#00f5d4'>Network / USB</b>"
+"<span id='usbSt' style='font-size:11px;color:#94a3b8;flex:1'>192.168.7.1</span>"
+"<button id='bAp' onclick='toggleNet(\"ap\")'>AP</button>"
+"<button id='bUsbLan' onclick='toggleNet(\"usb_lan\")'>USB LAN</button>"
+"<button id='bUsbDrv' onclick='toggleNet(\"usb_drive\")'>USB Drive</button>"
+"</div>"
+"<div class='row' style='border-top:1px solid #24304f;padding-top:8px'>"
 "<b style='font-size:12px;color:#38bdf8'>BLE (C6)</b>"
 "<span id='bleSt' style='font-size:11px;color:#94a3b8;flex:1'>Loading...</span>"
 "<button class='pri' onclick='bleScan()'>Scan</button>"
@@ -224,6 +235,18 @@ static const char k_index_html[] =
 "<button onclick=\"bleVol('down')\">V-</button>"
 "<button onclick=\"bleVol('mute')\">Mute</button>"
 "<button onclick=\"bleVol('up')\">V+</button>"
+"</div>"
+"<div class='row' style='border-top:1px solid #24304f;padding-top:8px'>"
+"<b style='font-size:12px;color:#00f5d4'>TinyML</b>"
+"<span id='mlSt' style='font-size:11px;color:#94a3b8;flex:1'>Ready</span>"
+"<button onclick='refreshMl()'>Refresh</button>"
+"<button class='red' onclick='mlUnload()'>Unload</button>"
+"</div>"
+"<div class='row'>"
+"<select id='mlSel' style='flex:1'></select>"
+"<button class='pri' onclick='mlLoad()'>Run</button>"
+"<input id='mlFile' type='file' accept='.espdl,.tflite,.mud,.txt' style='display:none' onchange='mlUpload(this)'>"
+"<button onclick=\"$('mlFile').click()\">Upload</button>"
 "</div>"
 "</div>"
 "<div class='card'>"
@@ -249,7 +272,12 @@ static const char k_index_html[] =
 "async function api(u,m='GET',b=null){const r=await fetch(u,{method:m,body:b});return r.text();}"
 "async function refresh(){try{"
 "const s=JSON.parse(await api('/api/status'));"
-"$('hud').textContent=`App:${s.app} | ${s.fps.toFixed(1)}fps | Flt:${s.filter_name} | ISO:${s.iso_manual?s.iso:'AUTO('+s.iso+')'} | Bat:${s.bat_mv}mV | PSRAM:${Math.round(s.psram/1024)}KB | IP:${s.ip} | LED:${s.led?'ON':'OFF'}`;"
+"window._st=s;"
+"$('hud').textContent=`App:${s.app} | ${s.fps.toFixed(1)}fps | Flt:${s.filter_name} | ISO:${s.iso_manual?s.iso:'AUTO('+s.iso+')'} | Bat:${s.bat_mv}mV | PSRAM:${Math.round(s.psram/1024)}KB | IP:${s.ip} | USB:${s.usb_lan_up?'LAN':(s.usb_drive_exposed?'DRV':'--')} | LED:${s.led?'ON':'OFF'}`;"
+"if($('usbSt')){$('usbSt').textContent=`${s.usb_lan_ip} | ${s.usb_drive_exposed?'Ext Drive (P4+SD)':'P4 Local'}`;"
+"$('bAp').className=s.ap_enabled?'pri':'';$('bAp').textContent='AP:'+(s.ap_enabled?'ON':'OFF');"
+"$('bUsbLan').className=s.usb_lan_enabled?'pri':'';$('bUsbLan').textContent='USB LAN:'+(s.usb_lan_enabled?'ON':'OFF');"
+"$('bUsbDrv').className=s.usb_drive_exposed?'red':'';$('bUsbDrv').textContent='Drive:'+(s.usb_drive_exposed?'USB':'P4');}"
 "const isel=$('isoSel');if(isel&&document.activeElement!==isel)isel.value=s.iso_manual?String(s.iso):'auto';"
 "const fsel=$('fltSel');if(fsel&&document.activeElement!==fsel&&s.filter)fsel.value=s.filter;"
 "const c=await api('/api/console');if(c&&c!==$('con').textContent){$('con').textContent=c;$('con').scrollTop=$('con').scrollHeight;}"
@@ -269,6 +297,7 @@ static const char k_index_html[] =
 "async function setIso(v){await api('/api/iso','POST',v);refresh();}"
 "async function setFilter(v){await api('/api/filter','POST',v);refresh();}"
 "async function wifiConnect(){const j=JSON.stringify({ssid:$('ssid').value,pass:$('pass').value});alert(await api('/api/wifi/connect','POST',j));}"
+"async function toggleNet(k){const s=window._st||{};const cur=k==='ap'?s.ap_enabled:(k==='usb_lan'?s.usb_lan_enabled:s.usb_drive_exposed);const o={};o[k]=!cur;await api('/api/network','POST',JSON.stringify(o));refresh();}"
 "async function refreshBle(){try{const b=JSON.parse(await api('/api/ble/status'));"
 "let tags=[];if(b.has_pacs||b.has_ascs)tags.push('LEA');if(b.has_vcs)tags.push('VCS');if(b.battery_pct>=0)tags.push('Bat:'+b.battery_pct+'%');if(b.vcs_volume>=0)tags.push('Vol:'+Math.round(b.vcs_volume*100/255)+'%');"
 "$('bleSt').textContent=b.status+(tags.length?' ['+tags.join(' ')+']':'');"
@@ -279,8 +308,19 @@ static const char k_index_html[] =
 "async function bleDisc(){await api('/api/ble/disconnect','POST','');refreshBle();}"
 "async function bleConn(){const v=$('bleDevs').value;if(!v)return;const [addr,t]=v.split('|');await api('/api/ble/connect','POST',JSON.stringify({addr,addr_type:parseInt(t)||0}));refreshBle();}"
 "async function bleVol(op){await api('/api/ble/volume','POST',JSON.stringify({op}));refreshBle();}"
+"async function refreshMl(){try{const m=JSON.parse(await api('/api/tinyml/models'));"
+"const st=m.status||{};"
+"$('mlSt').textContent=st.loaded?`${st.name} [${st.backend}/${st.task}] ${st.last_ms.toFixed(0)}ms`:(st.error||'No model active');"
+"const sel=$('mlSel'),prev=sel.value;"
+"sel.innerHTML=(m.models||[]).map(x=>`<option value='${x.path}'>[${x.backend}] ${x.name}${x.size_kb?' ('+x.size_kb+'KB)':''}</option>`).join('');"
+"if(prev)sel.value=prev;}catch(e){}}"
+"async function mlLoad(){const p=$('mlSel').value;if(!p)return;await api('/api/tinyml/load','POST',JSON.stringify({path:p}));setTimeout(refreshMl,500);}"
+"async function mlUnload(){await api('/api/tinyml/unload','POST','');refreshMl();}"
+"async function mlUpload(inp){const f=inp.files&&inp.files[0];if(!f)return;$('mlSt').textContent='Uploading '+f.name+'...';"
+"const r=await fetch('/api/tinyml/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f});"
+"alert(await r.text());inp.value='';refreshMl();}"
 "$('code').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();runCode();}});"
-"refreshFiles();refresh();refreshBle();setInterval(()=>{refresh();refreshBle();},1500);"
+"refreshFiles();refresh();refreshBle();refreshMl();setInterval(()=>{refresh();refreshBle();refreshMl();},2000);"
 "</script></body></html>";
 
 static char *read_req_body(httpd_req_t *req, size_t max_len)
@@ -334,6 +374,8 @@ static esp_err_t h_status(httpd_req_t *req)
     maix_wifi_get_status(&wst);
     maix_cam_status_t cst;
     maix_cam_get_status(&cst);
+    maix_usb_status_t ust;
+    maix_usb_get_status(&ust);
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "app", maix_ui_app_name(maix_ui_get_app()));
@@ -367,6 +409,13 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddStringToObject(root, "ap_ssid", wst.ap_ssid);
     cJSON_AddBoolToObject(root, "ap_enabled", wst.ap_enabled);
     cJSON_AddBoolToObject(root, "ap_active", wst.ap_active);
+    cJSON_AddBoolToObject(root, "usb_attached", ust.usb_attached);
+    cJSON_AddBoolToObject(root, "usb_lan_enabled", ust.lan_enabled);
+    cJSON_AddBoolToObject(root, "usb_lan_up", ust.lan_up);
+    cJSON_AddStringToObject(root, "usb_lan_ip", ust.lan_ip);
+    cJSON_AddBoolToObject(root, "usb_drive_exposed", ust.drive_exposed);
+    cJSON_AddBoolToObject(root, "p4_drive_ready", ust.p4_drive_ready);
+    cJSON_AddBoolToObject(root, "sd_drive_ready", ust.sd_drive_ready);
     cJSON_AddBoolToObject(root, "sd", maix_hw_sd_mounted());
     cJSON_AddBoolToObject(root, "led", maix_hw_get_led());
     cJSON_AddNumberToObject(root, "led_pct", maix_hw_get_led_pct());
@@ -417,12 +466,14 @@ static esp_err_t h_app(httpd_req_t *req)
     else if (strcmp(b, "filters") == 0) maix_ui_set_app(MAIX_APP_FILTERS);
     else if (strcmp(b, "face") == 0) maix_ui_set_app(MAIX_APP_FACE_AI);
     else if (strcmp(b, "person") == 0) maix_ui_set_app(MAIX_APP_PERSON_AI);
+    else if (strcmp(b, "tinyml") == 0) maix_ui_set_app(MAIX_APP_TINYML_LIST);
     else if (strcmp(b, "blobs") == 0) maix_ui_set_app(MAIX_APP_BLOBS);
     else if (strcmp(b, "qr") == 0) maix_ui_set_app(MAIX_APP_QR);
     else if (strcmp(b, "line") == 0) maix_ui_set_app(MAIX_APP_LINE_EDGE);
     else if (strcmp(b, "vec3d") == 0) maix_ui_set_app(MAIX_APP_VEC3D);
     else if (strcmp(b, "audio") == 0) maix_ui_set_app(MAIX_APP_AUDIO);
     else if (strcmp(b, "ble") == 0) maix_ui_set_app(MAIX_APP_BLE);
+    else if (strcmp(b, "network") == 0) maix_ui_set_app(MAIX_APP_NETWORK);
     else maix_ui_set_app(MAIX_APP_LAUNCHER);
     free(b);
     return httpd_resp_sendstr(req, "OK");
@@ -524,8 +575,8 @@ static esp_err_t h_snapshot(httpd_req_t *req)
 static esp_err_t h_files(httpd_req_t *req)
 {
     cJSON *arr = cJSON_CreateArray();
-    const char *dirs[2] = {MAIX_SD_ROOT "/scripts", MAIX_SPIFFS_ROOT};
-    for (int i = 0; i < 2; i++) {
+    const char *dirs[3] = {MAIX_SD_ROOT "/scripts", MAIX_P4_DISK_ROOT "/scripts", MAIX_SPIFFS_ROOT};
+    for (int i = 0; i < 3; i++) {
         DIR *d = opendir(dirs[i]);
         if (!d) continue;
         struct dirent *e;
@@ -569,7 +620,7 @@ static bool extract_path_query(httpd_req_t *req, char *out, size_t cap)
     char raw[192] = {0};
     if (httpd_query_key_value(q, "path", raw, sizeof(raw)) != ESP_OK) return false;
     url_decode(raw, out, cap);
-    if (strncmp(out, "/spiffs/", 8) != 0 && strncmp(out, "/sdcard/", 8) != 0) return false;
+    if (strncmp(out, "/spiffs/", 8) != 0 && strncmp(out, "/sdcard/", 8) != 0 && strncmp(out, "/p4disk/", 8) != 0) return false;
     if (strstr(out, "..")) return false;
     return true;
 }
@@ -805,6 +856,166 @@ static esp_err_t h_vec3d_tex(httpd_req_t *req)
     return err;
 }
 
+static esp_err_t h_tinyml_models(httpd_req_t *req)
+{
+    maix_tinyml_entry_t entries[24];
+    int n = maix_tinyml_list_models(entries, 24);
+    maix_tinyml_status_t st;
+    maix_tinyml_get_status(&st);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < n; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "name", entries[i].name);
+        cJSON_AddStringToObject(o, "path", entries[i].path);
+        cJSON_AddStringToObject(o, "backend", maix_tinyml_backend_name(entries[i].backend));
+        cJSON_AddStringToObject(o, "task", maix_tinyml_task_name(entries[i].task));
+        cJSON_AddNumberToObject(o, "size_kb", (double)entries[i].size_kb);
+        cJSON_AddItemToArray(arr, o);
+    }
+    cJSON_AddItemToObject(root, "models", arr);
+
+    cJSON *so = cJSON_CreateObject();
+    cJSON_AddBoolToObject(so, "loaded", st.loaded);
+    cJSON_AddStringToObject(so, "name", st.name);
+    cJSON_AddStringToObject(so, "path", st.path);
+    cJSON_AddStringToObject(so, "backend", maix_tinyml_backend_name(st.backend));
+    cJSON_AddStringToObject(so, "task", maix_tinyml_task_name(st.task));
+    cJSON_AddStringToObject(so, "in_dtype", maix_tensor_dtype_name(st.input.dtype));
+    cJSON_AddStringToObject(so, "out_dtype", maix_tensor_dtype_name(st.output.dtype));
+    cJSON_AddNumberToObject(so, "num_labels", st.num_labels);
+    cJSON_AddNumberToObject(so, "last_ms", st.last_ms);
+    cJSON_AddStringToObject(so, "error", st.error);
+    cJSON_AddItemToObject(root, "status", so);
+
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_tinyml_load(httpd_req_t *req)
+{
+    char *body = read_req_body(req, 512);
+    if (!body) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+    cJSON *j = cJSON_Parse(body);
+    free(body);
+    if (!j) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json");
+    cJSON *p = cJSON_GetObjectItem(j, "path");
+    if (!cJSON_IsString(p) || !p->valuestring[0]) {
+        cJSON_Delete(j);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing path");
+    }
+    maix_ui_launch_tinyml(p->valuestring);
+    cJSON_Delete(j);
+    return httpd_resp_sendstr(req, "LOADING");
+}
+
+static esp_err_t h_tinyml_unload(httpd_req_t *req)
+{
+    maix_tinyml_unload();
+    return httpd_resp_sendstr(req, "UNLOADED");
+}
+
+static esp_err_t h_tinyml_upload(httpd_req_t *req)
+{
+    char q[256] = {0};
+    char raw_name[96] = {0};
+    char name[96] = {0};
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "name", raw_name, sizeof(raw_name)) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing ?name=");
+    }
+    url_decode(raw_name, name, sizeof(name));
+    if (!name[0] || strchr(name, '/') || strchr(name, '\\') || strstr(name, "..")) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid filename");
+    }
+    if (!strstr(name, ".espdl") && !strstr(name, ".tflite") && !strstr(name, ".mud") && !strstr(name, ".txt")) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "only .espdl/.tflite/.mud/.txt allowed");
+    }
+    if (req->content_len == 0 || req->content_len > 12 * 1024 * 1024) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid file size");
+    }
+
+    char dst[160];
+    if (maix_hw_sd_mounted()) {
+        snprintf(dst, sizeof(dst), "%s/models/%s", MAIX_SD_ROOT, name);
+    } else if (maix_usb_is_p4_local()) {
+        snprintf(dst, sizeof(dst), "%s/models/%s", MAIX_P4_DISK_ROOT, name);
+    } else {
+        snprintf(dst, sizeof(dst), "%s/%s", MAIX_SPIFFS_ROOT, name);
+    }
+
+    FILE *f = fopen(dst, "wb");
+    if (!f) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "cannot open storage");
+    }
+    uint8_t *chunk = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!chunk) {
+        fclose(f);
+        return httpd_resp_send_500(req);
+    }
+    size_t rem = req->content_len;
+    bool ok = true;
+    while (rem > 0) {
+        int r = httpd_req_recv(req, (char *)chunk, rem < 4096 ? rem : 4096);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            ok = false;
+            break;
+        }
+        if (fwrite(chunk, 1, (size_t)r, f) != (size_t)r) {
+            ok = false;
+            break;
+        }
+        rem -= (size_t)r;
+    }
+    fclose(f);
+    free(chunk);
+    if (!ok) {
+        remove(dst);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "upload write failed");
+    }
+    char resp[192];
+    snprintf(resp, sizeof(resp), "Saved %s (%u KB)", dst, (unsigned)((req->content_len + 1023) / 1024));
+    return httpd_resp_sendstr(req, resp);
+}
+
+static esp_err_t h_network_post(httpd_req_t *req)
+{
+    char *body = read_req_body(req, 256);
+    if (!body) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty");
+    cJSON *j = cJSON_Parse(body);
+    free(body);
+    if (!j) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json");
+
+    cJSON *ap = cJSON_GetObjectItem(j, "ap");
+    cJSON *ulan = cJSON_GetObjectItem(j, "usb_lan");
+    cJSON *udrv = cJSON_GetObjectItem(j, "usb_drive");
+    if (cJSON_IsBool(ap)) maix_wifi_set_ap_enabled(cJSON_IsTrue(ap));
+    if (cJSON_IsBool(ulan)) maix_usb_set_lan_enabled(cJSON_IsTrue(ulan));
+    if (cJSON_IsBool(udrv)) maix_usb_set_drive_mode(cJSON_IsTrue(udrv));
+    cJSON_Delete(j);
+
+    maix_usb_status_t ust;
+    maix_usb_get_status(&ust);
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ap_enabled", maix_wifi_is_ap_enabled());
+    cJSON_AddBoolToObject(resp, "usb_lan_enabled", ust.lan_enabled);
+    cJSON_AddBoolToObject(resp, "usb_lan_up", ust.lan_up);
+    cJSON_AddStringToObject(resp, "usb_lan_ip", ust.lan_ip);
+    cJSON_AddBoolToObject(resp, "usb_drive_exposed", ust.drive_exposed);
+    char *txt = cJSON_PrintUnformatted(resp);
+    cJSON_Delete(resp);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
 /* Dedicated Port 81 MJPEG Streamer */
 static esp_err_t h_mjpeg_stream(httpd_req_t *req)
 {
@@ -840,7 +1051,7 @@ esp_err_t maix_web_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.ctrl_port = 32768;
-    cfg.max_uri_handlers = 32;
+    cfg.max_uri_handlers = 40;
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
 
@@ -880,6 +1091,11 @@ esp_err_t maix_web_start(void)
         {"/api/vec3d/texture.png", HTTP_GET,  h_vec3d_tex,      NULL},
         {"/api/vec3d/save",        HTTP_POST, h_vec3d_save,     NULL},
         {"/api/vec3d/reset",       HTTP_POST, h_vec3d_reset,    NULL},
+        {"/api/tinyml/models",     HTTP_GET,  h_tinyml_models,  NULL},
+        {"/api/tinyml/load",       HTTP_POST, h_tinyml_load,    NULL},
+        {"/api/tinyml/unload",     HTTP_POST, h_tinyml_unload,  NULL},
+        {"/api/tinyml/upload",     HTTP_POST, h_tinyml_upload,  NULL},
+        {"/api/network",           HTTP_POST, h_network_post,   NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(s_srv_ide, &uris[i]);

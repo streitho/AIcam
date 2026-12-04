@@ -7,6 +7,7 @@
 #include "maix_filters.h"
 #include "maix_hw.h"
 #include "maix_py.h"
+#include "maix_usb.h"
 #include "maix_vec3d.h"
 #include "maix_wifi.h"
 
@@ -68,14 +69,26 @@ static lv_image_dsc_t s_cam_img_dsc;
 /* UI widgets */
 static lv_obj_t *s_scr_launcher = NULL;
 static lv_obj_t *s_lbl_status_top = NULL;
-static lv_obj_t *s_btn_hotspot = NULL;
-static lv_obj_t *s_lbl_hotspot_title = NULL;
-static lv_obj_t *s_lbl_hotspot_sub = NULL;
+static lv_obj_t *s_btn_network = NULL;
+static lv_obj_t *s_lbl_network_title = NULL;
+static lv_obj_t *s_lbl_network_sub = NULL;
+static lv_obj_t *s_scr_network = NULL;
+static lv_obj_t *s_lbl_net_status = NULL;
+static lv_obj_t *s_btn_net_ap = NULL;
+static lv_obj_t *s_lbl_net_ap_t = NULL;
+static lv_obj_t *s_lbl_net_ap_s = NULL;
+static lv_obj_t *s_btn_net_usb_lan = NULL;
+static lv_obj_t *s_lbl_net_usb_lan_t = NULL;
+static lv_obj_t *s_lbl_net_usb_lan_s = NULL;
+static lv_obj_t *s_btn_net_usb_drv = NULL;
+static lv_obj_t *s_lbl_net_usb_drv_t = NULL;
+static lv_obj_t *s_lbl_net_usb_drv_s = NULL;
 static lv_obj_t *s_scr_live = NULL;
 static lv_obj_t *s_img_live = NULL;
 static lv_obj_t *s_lbl_live_hud = NULL;
 static lv_obj_t *s_btn_live_act = NULL;
 static lv_obj_t *s_scr_py_list = NULL;
+static lv_obj_t *s_scr_tinyml_list = NULL;
 static lv_obj_t *s_scr_ble = NULL;
 static lv_obj_t *s_lbl_ble_status = NULL;
 static uint32_t s_ble_ui_sig = 0xFFFFFFFF;
@@ -93,24 +106,34 @@ static char s_live_hud_txt[96] = {0};
 static char s_script_paths[16][96];
 static int s_script_count = 0;
 
+/* Discovered TinyML models + async load request */
+static maix_tinyml_entry_t s_tinyml_entries[24];
+static int s_tinyml_count = 0;
+static volatile bool s_tinyml_load_req = false;
+static char s_tinyml_pending_path[128] = {0};
+static volatile float s_tinyml_conf_th = 0.45f;
+
 const char *maix_ui_app_name(maix_app_id_t app)
 {
     switch (app) {
-    case MAIX_APP_LAUNCHER:  return "Launcher";
-    case MAIX_APP_CAMERA:    return "Camera";
-    case MAIX_APP_FILTERS:   return "CV Filters";
-    case MAIX_APP_FACE_AI:   return "Face AI";
-    case MAIX_APP_PERSON_AI: return "Person AI";
-    case MAIX_APP_BLOBS:     return "Find Blobs";
-    case MAIX_APP_QR:        return "QR Scanner";
-    case MAIX_APP_LINE_EDGE: return "Line/Edge";
-    case MAIX_APP_VEC3D:     return "3D Vector";
-    case MAIX_APP_PY_APPS:   return "Py Apps";
-    case MAIX_APP_PY_LIVE:   return "MaixPy";
-    case MAIX_APP_AUDIO:     return "Audio Mic";
-    case MAIX_APP_BLE:       return "Bluetooth";
-    case MAIX_APP_WEB_INFO:  return "Web/Sys";
-    default:                 return "Unknown";
+    case MAIX_APP_LAUNCHER:    return "Launcher";
+    case MAIX_APP_CAMERA:      return "Camera";
+    case MAIX_APP_FILTERS:     return "CV Filters";
+    case MAIX_APP_FACE_AI:     return "Face AI";
+    case MAIX_APP_PERSON_AI:   return "Person AI";
+    case MAIX_APP_TINYML_LIST: return "TinyML";
+    case MAIX_APP_TINYML_LIVE: return "TinyML Live";
+    case MAIX_APP_BLOBS:       return "Find Blobs";
+    case MAIX_APP_QR:          return "QR Scanner";
+    case MAIX_APP_LINE_EDGE:   return "Line/Edge";
+    case MAIX_APP_VEC3D:       return "3D Vector";
+    case MAIX_APP_PY_APPS:     return "Py Apps";
+    case MAIX_APP_PY_LIVE:     return "MaixPy";
+    case MAIX_APP_AUDIO:       return "Audio Mic";
+    case MAIX_APP_BLE:         return "Bluetooth";
+    case MAIX_APP_NETWORK:     return "Network";
+    case MAIX_APP_WEB_INFO:    return "Web/Sys";
+    default:                   return "Unknown";
     }
 }
 
@@ -158,23 +181,90 @@ static void style_btn(lv_obj_t *btn, uint32_t bg_hex)
     lv_obj_set_style_pad_hor(btn, 10, 0);
 }
 
-static void update_hotspot_btn_ui(void)
+static void update_network_btn_ui(void)
 {
-    static int s_last_state = -1;
-    if (!s_btn_hotspot || !s_lbl_hotspot_title || !s_lbl_hotspot_sub) return;
-    int on = maix_wifi_is_ap_enabled() ? 1 : 0;
-    if (on == s_last_state) return;
-    s_last_state = on;
-    lv_label_set_text(s_lbl_hotspot_title, on ? "WLAN Hotspot: ON" : "WLAN Hotspot: OFF");
-    lv_label_set_text(s_lbl_hotspot_sub, on ? "192.168.4.1 Full-Screen" : "Press to start SoftAP");
-    lv_obj_set_style_bg_color(s_btn_hotspot, lv_color_hex(on ? 0x0F5132 : 0x2D2A32), 0);
+    static uint32_t s_last_sig = 0xFFFFFFFF;
+    if (!s_btn_network || !s_lbl_network_title || !s_lbl_network_sub) return;
+    maix_usb_status_t ust;
+    maix_usb_get_status(&ust);
+    bool ap = maix_wifi_is_ap_enabled();
+    uint32_t sig = ((uint32_t)ap << 0) | ((uint32_t)ust.lan_enabled << 1) |
+                   ((uint32_t)ust.usb_attached << 2) | ((uint32_t)ust.drive_exposed << 3);
+    if (sig == s_last_sig) return;
+    s_last_sig = sig;
+
+    lv_label_set_text(s_lbl_network_title, "Network");
+    char sub[64];
+    snprintf(sub, sizeof(sub), "AP:%s | USB:%s%s",
+             ap ? "ON" : "OFF",
+             ust.lan_enabled ? (ust.usb_attached ? "LAN!" : "LAN") : "OFF",
+             ust.drive_exposed ? "+DRV" : "");
+    lv_label_set_text(s_lbl_network_sub, sub);
+    uint32_t col = (ap || ust.lan_up || ust.drive_exposed) ? 0x0F5132 : 0x2D2A32;
+    lv_obj_set_style_bg_color(s_btn_network, lv_color_hex(col), 0);
 }
 
-static void on_hotspot_toggle_click(lv_event_t *e)
+static void refresh_network_screen_ui(void)
 {
-    (void)e;
-    maix_wifi_set_ap_enabled(!maix_wifi_is_ap_enabled());
-    update_hotspot_btn_ui();
+    if (!s_scr_network) return;
+    maix_wifi_status_t wst;
+    maix_wifi_get_status(&wst);
+    maix_usb_status_t ust;
+    maix_usb_get_status(&ust);
+
+    if (s_lbl_net_status) {
+        char sbuf[192];
+        snprintf(sbuf, sizeof(sbuf),
+                 "Wi-Fi: %s\n"
+                 "USB LAN: http://%s (%s)\n"
+                 "Drives: %s (%s%s)",
+                 wst.sta_connected ? wst.sta_ip : (wst.ap_enabled ? "AP 192.168.4.1" : "OFF"),
+                 ust.lan_ip,
+                 ust.lan_enabled ? (ust.usb_attached ? "LINK UP" : "Ready") : "OFF",
+                 ust.drive_exposed ? "USB EXT" : "P4 Local",
+                 ust.p4_drive_ready ? "P4" : "",
+                 (ust.p4_drive_ready && ust.sd_drive_ready) ? "+SD" : (ust.sd_drive_ready ? "SD" : (ust.p4_drive_ready ? "" : "None")));
+        lv_label_set_text(s_lbl_net_status, sbuf);
+    }
+
+    bool ap = maix_wifi_is_ap_enabled();
+    if (s_btn_net_ap && s_lbl_net_ap_t && s_lbl_net_ap_s) {
+        lv_label_set_text(s_lbl_net_ap_t, ap ? "WLAN Hotspot: ON" : "WLAN Hotspot: OFF");
+        lv_label_set_text(s_lbl_net_ap_s, ap ? "192.168.4.1 (SoftAP)" : "Tap to enable Wi-Fi AP");
+        lv_obj_set_style_bg_color(s_btn_net_ap, lv_color_hex(ap ? 0x0F5132 : 0x2D2A32), 0);
+    }
+
+    if (s_btn_net_usb_lan && s_lbl_net_usb_lan_t && s_lbl_net_usb_lan_s) {
+        lv_label_set_text(s_lbl_net_usb_lan_t, ust.lan_enabled ? "USB LAN Tether: ON" : "USB LAN Tether: OFF");
+        lv_label_set_text(s_lbl_net_usb_lan_s,
+                          ust.lan_enabled ? "Web IDE http://192.168.7.1" : "Tap for USB Data LAN");
+        lv_obj_set_style_bg_color(s_btn_net_usb_lan, lv_color_hex(ust.lan_enabled ? 0x0E4F6E : 0x2D2A32), 0);
+    }
+
+    if (s_btn_net_usb_drv && s_lbl_net_usb_drv_t && s_lbl_net_usb_drv_s) {
+        lv_label_set_text(s_lbl_net_usb_drv_t,
+                          ust.drive_exposed ? "USB Drive (P4+SD): ON" : "USB Drive (P4+SD): OFF");
+        lv_label_set_text(s_lbl_net_usb_drv_s,
+                          ust.drive_exposed ? "Mounted as External Drives" : "Tap to expose P4 + SD to PC");
+        lv_obj_set_style_bg_color(s_btn_net_usb_drv, lv_color_hex(ust.drive_exposed ? 0x7C2D12 : 0x2D2A32), 0);
+    }
+}
+
+static void on_network_action_click(lv_event_t *e)
+{
+    int act = (int)(intptr_t)lv_event_get_user_data(e);
+    if (act == 0) {
+        maix_wifi_set_ap_enabled(!maix_wifi_is_ap_enabled());
+    } else if (act == 1) {
+        maix_usb_set_lan_enabled(!maix_usb_is_lan_enabled());
+    } else if (act == 2) {
+        maix_usb_set_drive_mode(!maix_usb_is_drive_exposed());
+    } else if (act == -1) {
+        maix_ui_set_app(MAIX_APP_LAUNCHER);
+        return;
+    }
+    refresh_network_screen_ui();
+    update_network_btn_ui();
 }
 
 static void on_launcher_item_click(lv_event_t *e)
@@ -321,6 +411,22 @@ static void on_live_action_click(lv_event_t *e)
                 handle_filter_double_tap();
             }
         }
+    } else if (app == MAIX_APP_TINYML_LIVE) {
+        if (act_indev && act_indev == s_indev_btn) {
+            int pct = maix_hw_cycle_led_pct();
+            if (pct == 0) snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: OFF");
+            else snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: %d%%", pct);
+            s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+        } else {
+            maix_tinyml_status_t st;
+            maix_tinyml_get_status(&st);
+            maix_tinyml_task_t nxt = MAIX_TINYML_TASK_CLASSIFY;
+            if (st.task == MAIX_TINYML_TASK_CLASSIFY) nxt = MAIX_TINYML_TASK_DETECT;
+            else if (st.task == MAIX_TINYML_TASK_DETECT) nxt = MAIX_TINYML_TASK_RAW;
+            maix_tinyml_set_task(nxt);
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "Task: %s", maix_tinyml_task_name(nxt));
+            s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+        }
     } else if (app == MAIX_APP_BLOBS) {
         s_sub_mode = (s_sub_mode + 1) & 3;
     } else if (app == MAIX_APP_LINE_EDGE) {
@@ -451,6 +557,15 @@ static void on_live_key(lv_event_t *e)
                 }
             }
         }
+    } else if (s_cur_app == MAIX_APP_TINYML_LIVE) {
+        float c = s_tinyml_conf_th;
+        if (key == LV_KEY_RIGHT || key == LV_KEY_UP) c += 0.05f;
+        else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) c -= 0.05f;
+        if (c < 0.15f) c = 0.15f;
+        if (c > 0.90f) c = 0.90f;
+        s_tinyml_conf_th = c;
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "Conf Thr: %.2f", c);
+        s_cam_toast_until_us = esp_timer_get_time() + 1000000LL;
     } else if (s_cur_app == MAIX_APP_BLOBS) {
         if (key == LV_KEY_RIGHT || key == LV_KEY_UP) s_sub_mode = (s_sub_mode + 1) & 3;
         else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) s_sub_mode = (s_sub_mode + 3) & 3;
@@ -507,6 +622,18 @@ static void on_script_click(lv_event_t *e)
     if (idx < s_script_count) {
         maix_ui_set_app(MAIX_APP_PY_LIVE);
         maix_py_run_file(s_script_paths[idx]);
+    }
+}
+
+static void on_tinyml_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0) {
+        maix_ui_set_app(MAIX_APP_LAUNCHER);
+        return;
+    }
+    if (idx < s_tinyml_count) {
+        maix_ui_launch_tinyml(s_tinyml_entries[idx].path);
     }
 }
 
@@ -676,9 +803,10 @@ static void build_launcher_screen(void)
     static const item_t items[] = {
         {"Camera & Rec",  "Photo / Zoom / MJPEG",   MAIX_APP_CAMERA,    0x1B3A4B},
         {"CV Filters",    "27 Maix2 / K230 Filters",MAIX_APP_FILTERS,   0x3D2645},
-        {"Face AI",       "ESP-DL + 5 Keypoints",   MAIX_APP_FACE_AI,   0x1D4D4F},
-        {"Person AI",     "ESP-DL Pedestrian Det",  MAIX_APP_PERSON_AI, 0x2D3A6E},
-        {"Find Blobs",    "CIE-LAB Color Tracker",  MAIX_APP_BLOBS,     0x4A2545},
+        {"Face AI",       "ESP-DL + 5 Keypoints",   MAIX_APP_FACE_AI,    0x1D4D4F},
+        {"Person AI",     "ESP-DL Pedestrian Det",  MAIX_APP_PERSON_AI,  0x2D3A6E},
+        {"TinyML Models", "ESP-DL + TFLite SD/ROM", MAIX_APP_TINYML_LIST,0x264653},
+        {"Find Blobs",    "CIE-LAB Color Tracker",  MAIX_APP_BLOBS,      0x4A2545},
         {"QR Scanner",    "Finder + CommProtocol",  MAIX_APP_QR,        0x3B3355},
         {"Line / Edge",   "Follower / Sobel / Mot", MAIX_APP_LINE_EDGE, 0x2B4162},
         {"3D Vector SfM", "2nd-Deriv -> 3D ThreeJS", MAIX_APP_VEC3D,    0x1B4965},
@@ -708,25 +836,97 @@ static void build_launcher_screen(void)
         lv_obj_add_event_cb(btn, on_launcher_item_click, LV_EVENT_CLICKED, (void *)(intptr_t)items[i].id);
     }
 
-    /* Lowest menu item: WLAN Hotspot ON/OFF toggle (full-screen live stream at 192.168.4.1) */
-    s_btn_hotspot = lv_button_create(list);
-    lv_obj_set_width(s_btn_hotspot, 224);
-    style_btn(s_btn_hotspot, 0x0F5132);
-    lv_obj_set_flex_flow(s_btn_hotspot, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_btn_hotspot, 2, 0);
+    /* Lowest menu item: Network (WLAN Hotspot + USB Data LAN Tethering + USB External Drive P4+SD) */
+    s_btn_network = lv_button_create(list);
+    lv_obj_set_width(s_btn_network, 224);
+    style_btn(s_btn_network, 0x0F5132);
+    lv_obj_set_flex_flow(s_btn_network, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_btn_network, 2, 0);
 
-    s_lbl_hotspot_title = lv_label_create(s_btn_hotspot);
-    lv_obj_set_style_text_color(s_lbl_hotspot_title, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_font(s_lbl_hotspot_title, &lv_font_montserrat_16, 0);
+    s_lbl_network_title = lv_label_create(s_btn_network);
+    lv_obj_set_style_text_color(s_lbl_network_title, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_lbl_network_title, &lv_font_montserrat_16, 0);
 
-    s_lbl_hotspot_sub = lv_label_create(s_btn_hotspot);
-    lv_obj_set_style_text_color(s_lbl_hotspot_sub, lv_color_hex(0xB8C7E0), 0);
-    lv_obj_set_style_text_font(s_lbl_hotspot_sub, &lv_font_montserrat_12, 0);
+    s_lbl_network_sub = lv_label_create(s_btn_network);
+    lv_obj_set_style_text_color(s_lbl_network_sub, lv_color_hex(0xB8C7E0), 0);
+    lv_obj_set_style_text_font(s_lbl_network_sub, &lv_font_montserrat_12, 0);
 
-    update_hotspot_btn_ui();
-    lv_obj_add_event_cb(s_btn_hotspot, on_hotspot_toggle_click, LV_EVENT_CLICKED, NULL);
+    update_network_btn_ui();
+    lv_obj_add_event_cb(s_btn_network, on_launcher_item_click, LV_EVENT_CLICKED, (void *)(intptr_t)MAIX_APP_NETWORK);
 
     lv_obj_set_user_data(s_scr_launcher, list);
+}
+
+static void build_network_screen(void)
+{
+    s_scr_network = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_scr_network, lv_color_hex(0x0B1020), 0);
+    lv_obj_set_style_pad_all(s_scr_network, 6, 0);
+    lv_obj_set_style_pad_row(s_scr_network, 6, 0);
+    lv_obj_set_flex_flow(s_scr_network, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *hdr = lv_label_create(s_scr_network);
+    lv_label_set_text(hdr, "Network & USB Data");
+    lv_obj_set_style_text_color(hdr, lv_color_hex(0x00F5D4), 0);
+    lv_obj_set_style_text_font(hdr, &lv_font_montserrat_16, 0);
+
+    s_lbl_net_status = lv_label_create(s_scr_network);
+    lv_obj_set_width(s_lbl_net_status, 224);
+    lv_obj_set_style_text_color(s_lbl_net_status, lv_color_hex(0xE2E8F0), 0);
+    lv_obj_set_style_text_font(s_lbl_net_status, &lv_font_montserrat_12, 0);
+
+    /* 1. WLAN Hotspot (Access Point) */
+    s_btn_net_ap = lv_button_create(s_scr_network);
+    lv_obj_set_width(s_btn_net_ap, 224);
+    style_btn(s_btn_net_ap, 0x0F5132);
+    lv_obj_set_flex_flow(s_btn_net_ap, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_btn_net_ap, 2, 0);
+    s_lbl_net_ap_t = lv_label_create(s_btn_net_ap);
+    lv_obj_set_style_text_color(s_lbl_net_ap_t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_lbl_net_ap_t, &lv_font_montserrat_14, 0);
+    s_lbl_net_ap_s = lv_label_create(s_btn_net_ap);
+    lv_obj_set_style_text_color(s_lbl_net_ap_s, lv_color_hex(0xB8C7E0), 0);
+    lv_obj_set_style_text_font(s_lbl_net_ap_s, &lv_font_montserrat_12, 0);
+    lv_obj_add_event_cb(s_btn_net_ap, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)0);
+
+    /* 2. USB Data LAN Tethering (CDC-NCM 192.168.7.1 Web IDE Server) */
+    s_btn_net_usb_lan = lv_button_create(s_scr_network);
+    lv_obj_set_width(s_btn_net_usb_lan, 224);
+    style_btn(s_btn_net_usb_lan, 0x0E4F6E);
+    lv_obj_set_flex_flow(s_btn_net_usb_lan, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_btn_net_usb_lan, 2, 0);
+    s_lbl_net_usb_lan_t = lv_label_create(s_btn_net_usb_lan);
+    lv_obj_set_style_text_color(s_lbl_net_usb_lan_t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_lbl_net_usb_lan_t, &lv_font_montserrat_14, 0);
+    s_lbl_net_usb_lan_s = lv_label_create(s_btn_net_usb_lan);
+    lv_obj_set_style_text_color(s_lbl_net_usb_lan_s, lv_color_hex(0xB8C7E0), 0);
+    lv_obj_set_style_text_font(s_lbl_net_usb_lan_s, &lv_font_montserrat_12, 0);
+    lv_obj_add_event_cb(s_btn_net_usb_lan, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)1);
+
+    /* 3. USB External Drive Switch (P4 Internal Flash + microSD Card) */
+    s_btn_net_usb_drv = lv_button_create(s_scr_network);
+    lv_obj_set_width(s_btn_net_usb_drv, 224);
+    style_btn(s_btn_net_usb_drv, 0x2D2A32);
+    lv_obj_set_flex_flow(s_btn_net_usb_drv, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_btn_net_usb_drv, 2, 0);
+    s_lbl_net_usb_drv_t = lv_label_create(s_btn_net_usb_drv);
+    lv_obj_set_style_text_color(s_lbl_net_usb_drv_t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_lbl_net_usb_drv_t, &lv_font_montserrat_14, 0);
+    s_lbl_net_usb_drv_s = lv_label_create(s_btn_net_usb_drv);
+    lv_obj_set_style_text_color(s_lbl_net_usb_drv_s, lv_color_hex(0xB8C7E0), 0);
+    lv_obj_set_style_text_font(s_lbl_net_usb_drv_s, &lv_font_montserrat_12, 0);
+    lv_obj_add_event_cb(s_btn_net_usb_drv, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)2);
+
+    /* 4. Back */
+    lv_obj_t *back = lv_button_create(s_scr_network);
+    lv_obj_set_width(back, 224);
+    style_btn(back, 0x3D2645);
+    lv_obj_t *bl = lv_label_create(back);
+    lv_label_set_text(bl, "< Back to Launcher");
+    lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_add_event_cb(back, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
+
+    refresh_network_screen_ui();
 }
 
 static void build_live_screen(void)
@@ -779,8 +979,8 @@ static void populate_py_list_screen(void)
     lv_obj_set_style_text_font(hdr, &lv_font_montserrat_16, 0);
 
     s_script_count = 0;
-    const char *dirs[2] = {MAIX_SD_ROOT "/scripts", MAIX_SPIFFS_ROOT};
-    for (int d = 0; d < 2; d++) {
+    const char *dirs[3] = {MAIX_SD_ROOT "/scripts", MAIX_P4_DISK_ROOT "/scripts", MAIX_SPIFFS_ROOT};
+    for (int d = 0; d < 3; d++) {
         DIR *dir = opendir(dirs[d]);
         if (!dir) continue;
         struct dirent *ent;
@@ -806,6 +1006,76 @@ static void populate_py_list_screen(void)
     lv_label_set_text(bl, "< Back to Launcher");
     lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
     lv_obj_add_event_cb(back, on_script_click, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
+}
+
+static void populate_tinyml_list_screen(void)
+{
+    if (s_scr_tinyml_list) {
+        lv_obj_delete(s_scr_tinyml_list);
+        s_scr_tinyml_list = NULL;
+    }
+    s_scr_tinyml_list = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_scr_tinyml_list, lv_color_hex(0x0B1020), 0);
+    lv_obj_set_style_pad_all(s_scr_tinyml_list, 6, 0);
+    lv_obj_set_style_pad_row(s_scr_tinyml_list, 6, 0);
+    lv_obj_set_flex_flow(s_scr_tinyml_list, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *hdr = lv_label_create(s_scr_tinyml_list);
+    lv_label_set_text(hdr, "TinyML Models (ESP-DL/TFLM)");
+    lv_obj_set_style_text_color(hdr, lv_color_hex(0x00F5D4), 0);
+    lv_obj_set_style_text_font(hdr, &lv_font_montserrat_14, 0);
+
+    s_tinyml_count = maix_tinyml_list_models(s_tinyml_entries, 24);
+    for (int i = 0; i < s_tinyml_count; i++) {
+        const maix_tinyml_entry_t *e = &s_tinyml_entries[i];
+        lv_obj_t *btn = lv_button_create(s_scr_tinyml_list);
+        lv_obj_set_width(btn, 224);
+        uint32_t col = 0x1D4D4F;
+        if (e->backend == MAIX_TINYML_BACKEND_TFLM) col = 0x2B4162;
+        else if (e->backend == MAIX_TINYML_BACKEND_ESPDL) col = 0x1E4620;
+        style_btn(btn, col);
+        lv_obj_set_flex_flow(btn, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(btn, 2, 0);
+
+        lv_obj_t *l1 = lv_label_create(btn);
+        lv_label_set_text(l1, e->name);
+        lv_obj_set_style_text_color(l1, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(l1, &lv_font_montserrat_14, 0);
+
+        char sub[64];
+        if (e->size_kb > 0) {
+            snprintf(sub, sizeof(sub), "[%s] %s (%lu KB)",
+                     maix_tinyml_backend_name(e->backend),
+                     maix_tinyml_task_name(e->task),
+                     (unsigned long)e->size_kb);
+        } else {
+            snprintf(sub, sizeof(sub), "[%s] %s",
+                     maix_tinyml_backend_name(e->backend),
+                     maix_tinyml_task_name(e->task));
+        }
+        lv_obj_t *l2 = lv_label_create(btn);
+        lv_label_set_text(l2, sub);
+        lv_obj_set_style_text_color(l2, lv_color_hex(0xB8C7E0), 0);
+        lv_obj_set_style_text_font(l2, &lv_font_montserrat_12, 0);
+
+        lv_obj_add_event_cb(btn, on_tinyml_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+
+    if (s_tinyml_count <= 2) {
+        lv_obj_t *hint = lv_label_create(s_scr_tinyml_list);
+        lv_obj_set_width(hint, 224);
+        lv_label_set_text(hint, "Copy .espdl / .tflite / .mud\ninto /sdcard/models/");
+        lv_obj_set_style_text_color(hint, lv_color_hex(0x94A3B8), 0);
+        lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, 0);
+    }
+
+    lv_obj_t *back = lv_button_create(s_scr_tinyml_list);
+    lv_obj_set_width(back, 224);
+    style_btn(back, 0x3D2645);
+    lv_obj_t *bl = lv_label_create(back);
+    lv_label_set_text(bl, "< Back to Launcher");
+    lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_add_event_cb(back, on_tinyml_click, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
 }
 
 static void build_info_screen(void)
@@ -857,11 +1127,21 @@ static void apply_screen_switch_locked(maix_app_id_t target)
         populate_py_list_screen();
         lv_screen_load(s_scr_py_list);
         clear_and_repopulate_group(s_scr_py_list);
+    } else if (target == MAIX_APP_TINYML_LIST) {
+        lv_group_set_editing(s_grp, false);
+        populate_tinyml_list_screen();
+        lv_screen_load(s_scr_tinyml_list);
+        clear_and_repopulate_group(s_scr_tinyml_list);
     } else if (target == MAIX_APP_BLE) {
         lv_group_set_editing(s_grp, false);
         populate_ble_screen();
         lv_screen_load(s_scr_ble);
         clear_and_repopulate_group(s_scr_ble);
+    } else if (target == MAIX_APP_NETWORK) {
+        lv_group_set_editing(s_grp, false);
+        refresh_network_screen_ui();
+        lv_screen_load(s_scr_network);
+        clear_and_repopulate_group(s_scr_network);
     } else if (target == MAIX_APP_WEB_INFO) {
         lv_group_set_editing(s_grp, false);
         lv_screen_load(s_scr_info);
@@ -953,10 +1233,13 @@ static void ui_timer_cb(lv_timer_t *t)
         int bp = maix_hw_battery_pct();
         char buf[64];
         snprintf(buf, sizeof(buf), "MaixOS | %s | %d%%",
-                 wst.sta_connected ? wst.sta_ip : (wst.ap_active ? "192.168.4.1" : "AP OFF"),
+                 maix_usb_is_lan_up() ? MAIX_USB_LAN_IP :
+                 (wst.sta_connected ? wst.sta_ip : (wst.ap_active ? "192.168.4.1" : "Net OFF")),
                  bp >= 0 ? bp : 100);
         lv_label_set_text(s_lbl_status_top, buf);
-        update_hotspot_btn_ui();
+        update_network_btn_ui();
+    } else if (s_cur_app == MAIX_APP_NETWORK) {
+        refresh_network_screen_ui();
     } else if (s_cur_app == MAIX_APP_BLE && s_lbl_ble_status) {
         maix_ble_status_t bst;
         maix_ble_get_status(&bst);
@@ -992,20 +1275,24 @@ static void ui_timer_cb(lv_timer_t *t)
         maix_wifi_get_status(&wst);
         maix_cam_status_t cst;
         maix_cam_get_status(&cst);
-        char buf[256];
+        maix_usb_status_t ust;
+        maix_usb_get_status(&ust);
+        char buf[300];
         snprintf(buf, sizeof(buf),
                  "Web IDE: http://%s\n"
+                 "USB LAN: http://%s (%s)\n"
                  "SoftAP : %s (maixcam2)\n"
                  "MJPEG  : :81/stream  Comm: :5555\n"
                  "Camera : %s (%.1f fps)\n"
                  "PSRAM  : %lu KB  Bat: %dmV\n"
-                 "SD Card: %s  LED: %d%%  BL: %d%%",
+                 "Drives : %s  LED: %d%%  BL: %d%%",
                  maix_wifi_best_ip(),
+                 ust.lan_ip, ust.lan_enabled ? (ust.usb_attached ? "UP" : "Ready") : "OFF",
                  wst.ap_ssid[0] ? wst.ap_ssid : "MaixP4-EYE",
                  cst.status, cst.fps,
                  (unsigned long)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                  maix_hw_battery_mv(),
-                 maix_hw_sd_mounted() ? "Mounted" : "SPIFFS",
+                 ust.drive_exposed ? "USB Ext" : (maix_hw_sd_mounted() ? "SD+P4" : "P4/SPIFFS"),
                  maix_hw_get_led_pct(),
                  maix_hw_get_brightness());
         lv_label_set_text(s_lbl_info_body, buf);
@@ -1024,6 +1311,10 @@ static void back_btn_handler(bool long_press)
         maix_hw_set_led(!maix_hw_get_led());
         return;
     }
+    if (s_cur_app == MAIX_APP_TINYML_LIVE) {
+        maix_ui_set_app(MAIX_APP_TINYML_LIST);
+        return;
+    }
     if (s_cur_app != MAIX_APP_LAUNCHER) {
         maix_py_stop();
         maix_ui_set_app(MAIX_APP_LAUNCHER);
@@ -1039,13 +1330,14 @@ static void vision_worker_task(void *arg)
 
     while (1) {
         maix_app_id_t app = s_cur_app;
-        if (app == MAIX_APP_LAUNCHER || app == MAIX_APP_PY_APPS || app == MAIX_APP_BLE || app == MAIX_APP_WEB_INFO) {
-            /* Stream smoothly (~20fps) when WLAN Hotspot is ON, or low-rate (~5fps) when OFF */
+        if (app == MAIX_APP_LAUNCHER || app == MAIX_APP_PY_APPS || app == MAIX_APP_TINYML_LIST ||
+            app == MAIX_APP_BLE || app == MAIX_APP_NETWORK || app == MAIX_APP_WEB_INFO) {
+            /* Stream smoothly (~20fps) when WLAN Hotspot or USB LAN is active */
             if (maix_cam_read_rgb565(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 100)) {
                 maix_filter_apply_active_pipeline(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
                 maix_cam_publish_display_frame(s_work_320, MAIX_CAM_W, MAIX_CAM_H);
             }
-            vTaskDelay(pdMS_TO_TICKS(maix_wifi_is_ap_enabled() ? 35 : 180));
+            vTaskDelay(pdMS_TO_TICKS((maix_wifi_is_ap_enabled() || maix_usb_is_lan_up()) ? 35 : 180));
             continue;
         }
         if (app == MAIX_APP_PY_LIVE) {
@@ -1303,6 +1595,94 @@ static void vision_worker_task(void *arg)
                 maix_comm_report_text(0x11, msg);
             }
             snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "Person:%d  %.0fms  %.1ffps", n, ms, app_fps);
+        } else if (app == MAIX_APP_TINYML_LIVE) {
+            if (s_tinyml_load_req) {
+                s_tinyml_load_req = false;
+                char path_copy[128];
+                snprintf(path_copy, sizeof(path_copy), "%s", s_tinyml_pending_path);
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 40, 95, 240, 48, MAIX_RGB565(12, 20, 38));
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 40, 95, 240, 48, MAIX_COL_CYAN, 2);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 52, 112, "Loading TinyML...", MAIX_COL_CYAN, 2);
+                maix_cv_crop_to_240(s_work_320, s_lcd_240);
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "Loading model...");
+                s_frame_dirty = true;
+                vTaskDelay(pdMS_TO_TICKS(15));
+                maix_tinyml_load(path_copy, MAIX_TINYML_TASK_AUTO);
+            }
+
+            maix_tinyml_status_t st;
+            maix_tinyml_get_status(&st);
+            if (!st.loaded) {
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 44, 88, 232, 60, MAIX_RGB565(48, 12, 16));
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 44, 88, 232, 60, MAIX_COL_RED, 2);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 52, 98, "TINYML LOAD ERR", MAIX_COL_RED, 1);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 52, 116, st.error[0] ? st.error : "Select a model", MAIX_COL_WHITE, 1);
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "Load failed | BTN1=Models");
+            } else if (st.task == MAIX_TINYML_TASK_CLASSIFY) {
+                maix_cls_result_t cls[3];
+                float ms = 0.0f;
+                int nc = maix_tinyml_classify(s_work_320, MAIX_CAM_W, MAIX_CAM_H, cls, 3, &ms);
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 40, 4, 240, 14 + nc * 14, MAIX_RGB565(10, 16, 30));
+                for (int i = 0; i < nc; i++) {
+                    char line[48];
+                    snprintf(line, sizeof(line), "%d:%s %.0f%%", i + 1, cls[i].label, cls[i].score * 100.0f);
+                    maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 46, 8 + i * 14, line,
+                                     i == 0 ? MAIX_COL_GREEN : MAIX_COL_WHITE, 1);
+                }
+                if (nc > 0) {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "CLS:%s,%.3f", cls[0].label, cls[0].score);
+                    maix_comm_report_text(0x16, msg);
+                }
+                if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
+                } else {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s %.0f%% %.0fms",
+                             nc > 0 ? cls[0].label : "none", nc > 0 ? cls[0].score * 100.0f : 0.0f, ms);
+                }
+            } else if (st.task == MAIX_TINYML_TASK_DETECT) {
+                maix_ai_det_t dets[10];
+                float ms = 0.0f;
+                int n = maix_tinyml_detect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, s_tinyml_conf_th, 0.45f, dets, 10, &ms);
+                for (int i = 0; i < n; i++) {
+                    maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, dets[i].x, dets[i].y, dets[i].w, dets[i].h, MAIX_COL_GREEN, 2);
+                    char tag[40];
+                    snprintf(tag, sizeof(tag), "%s %.2f", dets[i].label, dets[i].score);
+                    maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, dets[i].x, dets[i].y > 10 ? dets[i].y - 10 : 0, tag, MAIX_COL_GREEN, 1);
+                    for (int k = 0; k < dets[i].num_keypoints; k++) {
+                        maix_draw_circle(s_work_320, MAIX_CAM_W, MAIX_CAM_H, dets[i].keypoints[k * 2], dets[i].keypoints[k * 2 + 1], 2, MAIX_COL_YELLOW, -1);
+                    }
+                }
+                if (n > 0) {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "DET:%s,%d,%d,%d,%d,%.2f",
+                             dets[0].label, dets[0].x, dets[0].y, dets[0].w, dets[0].h, dets[0].score);
+                    maix_comm_report_text(0x17, msg);
+                }
+                if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
+                } else {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "[%s] D:%d %.0fms %.1ffps",
+                             maix_tinyml_backend_name(st.backend), n, ms, app_fps);
+                }
+            } else {
+                float raw[8] = {0};
+                float ms = 0.0f;
+                int nr = maix_tinyml_infer_raw(NULL, 0, s_work_320, MAIX_CAM_W, MAIX_CAM_H, 0, raw, 8, &ms);
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 40, 4, 240, 46, MAIX_RGB565(10, 16, 30));
+                char r1[56], r2[56];
+                snprintf(r1, sizeof(r1), "RAW[%s] out=%d (%.0fms)", maix_tinyml_backend_name(st.backend), st.output.numel, ms);
+                snprintf(r2, sizeof(r2), "v: %.2f %.2f %.2f %.2f",
+                         nr > 0 ? raw[0] : 0.0f, nr > 1 ? raw[1] : 0.0f,
+                         nr > 2 ? raw[2] : 0.0f, nr > 3 ? raw[3] : 0.0f);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 46, 10, r1, MAIX_COL_CYAN, 1);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 46, 28, r2, MAIX_COL_YELLOW, 1);
+                if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
+                } else {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "RAW %.0fms | ENC=Task", ms);
+                }
+            }
         } else if (app == MAIX_APP_BLOBS) {
             int pre = s_sub_mode & 3;
             maix_lab_thresh_t th = maix_cv_preset_thresh(pre);
@@ -1401,6 +1781,17 @@ void maix_ui_enter_py_live(void)
     maix_ui_set_app(MAIX_APP_PY_LIVE);
 }
 
+void maix_ui_launch_tinyml(const char *model_path)
+{
+    if (!model_path || !model_path[0]) {
+        maix_ui_set_app(MAIX_APP_TINYML_LIST);
+        return;
+    }
+    snprintf(s_tinyml_pending_path, sizeof(s_tinyml_pending_path), "%s", model_path);
+    s_tinyml_load_req = true;
+    maix_ui_set_app(MAIX_APP_TINYML_LIVE);
+}
+
 maix_app_id_t maix_ui_get_app(void) { return s_cur_app; }
 
 void maix_ui_init(lv_display_t *disp)
@@ -1424,6 +1815,7 @@ void maix_ui_init(lv_display_t *disp)
         bind_all_indevs_to_group(s_grp);
 
         build_launcher_screen();
+        build_network_screen();
         build_live_screen();
         build_info_screen();
 
@@ -1434,6 +1826,6 @@ void maix_ui_init(lv_display_t *disp)
 
     maix_py_set_frame_cb(maix_ui_push_py_frame);
     maix_hw_register_back_btn_cb(back_btn_handler);
-    xTaskCreatePinnedToCore(vision_worker_task, "maix_vis", 8192, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(vision_worker_task, "maix_vis", 16384, NULL, 5, NULL, 1);
     ESP_LOGI(TAG, "MaixOS 240x240 LVGL launcher started");
 }

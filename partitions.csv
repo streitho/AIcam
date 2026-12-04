@@ -2,4 +2,5 @@
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
 factory,  app,  factory, 0x10000,  0xB00000,
-storage,  data, spiffs,  0xB10000, 0x4F0000,
+storage,  data, spiffs,  0xB10000, 0x200000,
+p4_drive, data, fat,     0xD10000, 0x2F0000,
