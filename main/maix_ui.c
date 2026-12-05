@@ -1644,13 +1644,35 @@ static void vision_worker_task(void *arg)
                 maix_ai_det_t dets[10];
                 float ms = 0.0f;
                 int n = maix_tinyml_detect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, s_tinyml_conf_th, 0.45f, dets, 10, &ms);
+                static const uint16_t k_det_cols[6] = {
+                    MAIX_COL_GREEN, MAIX_COL_CYAN, MAIX_COL_YELLOW,
+                    MAIX_COL_MAGENTA, MAIX_COL_ORANGE, MAIX_COL_RED
+                };
+                static const uint8_t k_pose_limbs[16][2] = {
+                    {0,1},{0,2},{1,3},{2,4},{5,6},{5,7},{7,9},{6,8},
+                    {8,10},{5,11},{6,12},{11,12},{11,13},{13,15},{12,14},{14,16}
+                };
                 for (int i = 0; i < n; i++) {
-                    maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, dets[i].x, dets[i].y, dets[i].w, dets[i].h, MAIX_COL_GREEN, 2);
+                    uint16_t bcol = k_det_cols[(unsigned)dets[i].class_id % 6];
+                    maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, dets[i].x, dets[i].y, dets[i].w, dets[i].h, bcol, 2);
                     char tag[40];
                     snprintf(tag, sizeof(tag), "%s %.2f", dets[i].label, dets[i].score);
-                    maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, dets[i].x, dets[i].y > 10 ? dets[i].y - 10 : 0, tag, MAIX_COL_GREEN, 1);
+                    maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, dets[i].x, dets[i].y > 10 ? dets[i].y - 10 : 0, tag, bcol, 1);
+                    if (dets[i].num_keypoints >= 17) {
+                        for (int l = 0; l < 16; l++) {
+                            int a = k_pose_limbs[l][0], b = k_pose_limbs[l][1];
+                            int ax = dets[i].keypoints[a * 2], ay = dets[i].keypoints[a * 2 + 1];
+                            int bx = dets[i].keypoints[b * 2], by = dets[i].keypoints[b * 2 + 1];
+                            if ((ax > 0 || ay > 0) && (bx > 0 || by > 0)) {
+                                maix_draw_line(s_work_320, MAIX_CAM_W, MAIX_CAM_H, ax, ay, bx, by, MAIX_COL_CYAN, 2);
+                            }
+                        }
+                    }
                     for (int k = 0; k < dets[i].num_keypoints; k++) {
-                        maix_draw_circle(s_work_320, MAIX_CAM_W, MAIX_CAM_H, dets[i].keypoints[k * 2], dets[i].keypoints[k * 2 + 1], 2, MAIX_COL_YELLOW, -1);
+                        int kx = dets[i].keypoints[k * 2], ky = dets[i].keypoints[k * 2 + 1];
+                        if (kx > 0 || ky > 0) {
+                            maix_draw_circle(s_work_320, MAIX_CAM_W, MAIX_CAM_H, kx, ky, 2, MAIX_COL_YELLOW, -1);
+                        }
                     }
                 }
                 if (n > 0) {

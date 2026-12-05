@@ -21,7 +21,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "dl_detect_yolo11_postprocessor.hpp"
+#include "dl_image_preprocessor.hpp"
+#include "dl_math.hpp"
 #include "dl_model_base.hpp"
+#include "dl_pose_yolo11_postprocessor.hpp"
 #include "dl_tensor_base.hpp"
 #include "human_face_detect.hpp"
 #include "pedestrian_detect.hpp"
@@ -32,6 +36,13 @@ static SemaphoreHandle_t s_ai_lock = NULL;
 static HumanFaceDetect *s_face_det = nullptr;
 static PedestrianDetect *s_ped_det = nullptr;
 
+typedef enum {
+    ESPDL_YOLO_NONE = 0,
+    ESPDL_YOLO11_DETECT,
+    ESPDL_YOLO11_POSE,
+    ESPDL_YOLO26_DETECT,
+} espdl_yolo_kind_t;
+
 /* Active unified TinyML session */
 typedef struct {
     bool loaded;
@@ -41,6 +52,9 @@ typedef struct {
     maix_tinyml_backend_t backend;
     maix_tinyml_task_t task;
     dl::Model *espdl_model;
+    dl::image::ImagePreprocessor *espdl_preproc;
+    dl::detect::DetectPostprocessor *espdl_post;
+    espdl_yolo_kind_t espdl_yolo;
     maix_tflm_ctx_t *tflm_ctx;
     int input_count;
     int output_count;
@@ -54,8 +68,26 @@ typedef struct {
     char error[96];
 } tinyml_session_t;
 
+static const char *const k_coco80_labels[80] = {
+    "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
+    "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
+    "elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
+    "skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket","bottle",
+    "wine glass","cup","fork","knife","spoon","bowl","banana","apple","sandwich","orange",
+    "broccoli","carrot","hot dog","pizza","donut","cake","chair","couch","potted plant","bed",
+    "dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone","microwave","oven",
+    "toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear","hair drier","toothbrush",
+};
+
 static tinyml_session_t s_tml = {};
 static std::vector<std::string> s_labels;
+
+static void load_default_coco80_labels(void)
+{
+    s_labels.clear();
+    s_labels.reserve(80);
+    for (int i = 0; i < 80; i++) s_labels.emplace_back(k_coco80_labels[i]);
+}
 static float *s_out_scratch = nullptr;
 static int s_out_scratch_cap = 0;
 
@@ -744,6 +776,14 @@ extern "C" int maix_tinyml_list_models(maix_tinyml_entry_t *out, int max_entries
 
 static void unload_locked(void)
 {
+    if (s_tml.espdl_post) {
+        delete s_tml.espdl_post;
+        s_tml.espdl_post = nullptr;
+    }
+    if (s_tml.espdl_preproc) {
+        delete s_tml.espdl_preproc;
+        s_tml.espdl_preproc = nullptr;
+    }
     if (s_tml.espdl_model) {
         delete s_tml.espdl_model;
         s_tml.espdl_model = nullptr;
@@ -896,6 +936,7 @@ static bool load_locked(const char *spec, maix_tinyml_task_t task_hint)
             ESP_LOGE(TAG, "%s", s_tml.error);
             return false;
         }
+        m->minimize();
         s_tml.espdl_model = m;
         s_tml.backend = MAIX_TINYML_BACKEND_ESPDL;
         s_tml.input_count = (int)m->get_inputs().size();
@@ -905,6 +946,42 @@ static bool load_locked(const char *spec, maix_tinyml_task_t task_hint)
         dl::TensorBase *out0 = espdl_get_tensor_by_idx(m->get_outputs(), 0, &out_name);
         espdl_fill_tensor_info(in0, in_name, &s_tml.input);
         espdl_fill_tensor_info(out0, out_name, &s_tml.output);
+
+        /* Auto-detect Espressif multi-head YOLO11 / YOLO11-Pose / YOLO11-Seg / YOLO26 .espdl models */
+        bool has_y11 = (m->get_output("box0") && m->get_output("score0") &&
+                        m->get_output("box1") && m->get_output("score1") &&
+                        m->get_output("box2") && m->get_output("score2"));
+        bool has_y11_pose = has_y11 && (m->get_output("kpt0") && m->get_output("kpt1") && m->get_output("kpt2"));
+        bool has_y26 = (m->get_output("one2one_p3_box") && m->get_output("one2one_p4_box") && m->get_output("one2one_p5_box") &&
+                        m->get_output("one2one_p3_cls") && m->get_output("one2one_p4_cls") && m->get_output("one2one_p5_cls"));
+
+        if (has_y11_pose || has_y11 || has_y26) {
+            s_tml.espdl_preproc = new dl::image::ImagePreprocessor(m, {0, 0, 0}, {255, 255, 255});
+            s_tml.espdl_preproc->enable_letterbox({114, 114, 114});
+            if (has_y11_pose) {
+                s_tml.espdl_yolo = ESPDL_YOLO11_POSE;
+                s_tml.espdl_post = new dl::detect::yolo11posePostProcessor(
+                    m, s_tml.espdl_preproc, 0.25f, 0.65f, 10, {{8, 8, 4, 4}, {16, 16, 8, 8}, {32, 32, 16, 16}});
+                if (s_labels.empty()) s_labels.emplace_back("person");
+            } else if (has_y11) {
+                s_tml.espdl_yolo = ESPDL_YOLO11_DETECT;
+                s_tml.espdl_post = new dl::detect::yolo11PostProcessor(
+                    m, s_tml.espdl_preproc, 0.25f, 0.65f, 10, {{8, 8, 4, 4}, {16, 16, 8, 8}, {32, 32, 16, 16}});
+                dl::TensorBase *sc0 = m->get_output("score0");
+                if (s_labels.empty() && sc0 && sc0->shape.size() >= 4 && sc0->shape[3] == 80) {
+                    load_default_coco80_labels();
+                }
+            } else {
+                s_tml.espdl_yolo = ESPDL_YOLO26_DETECT;
+                dl::TensorBase *c3 = m->get_output("one2one_p3_cls");
+                if (s_labels.empty() && c3 && c3->shape.size() >= 4) {
+                    if (c3->shape[3] == 80) load_default_coco80_labels();
+                    else if (c3->shape[3] == 1) s_labels.emplace_back("obj");
+                }
+            }
+            mud_task = MAIX_TINYML_TASK_DETECT;
+            ESP_LOGI(TAG, "Detected native ESP-DL multi-head YOLO mode=%d", (int)s_tml.espdl_yolo);
+        }
     } else if (has_suffix_ci(model_file, ".tflite")) {
         ESP_LOGI(TAG, "Loading custom TFLite Micro model: %s", model_file);
         char err[96] = {0};
@@ -1189,6 +1266,66 @@ static int apply_nms(std::vector<maix_ai_det_t> &cands, float iou_th, maix_ai_de
     return kept;
 }
 
+template <typename T>
+static void decode_yolo26_stage(dl::TensorBase *p_box, dl::TensorBase *p_cls,
+                                int stride, float conf_th,
+                                int border_left, int border_top,
+                                float inv_sx, float inv_sy, int img_w, int img_h,
+                                std::vector<maix_ai_det_t> &cands)
+{
+    if (!p_box || !p_cls || p_cls->shape.size() < 4) return;
+    int grid_h = p_cls->shape[1];
+    int grid_w = p_cls->shape[2];
+    int num_cls = p_cls->shape[3];
+    float box_scale = DL_SCALE(p_box->exponent);
+    float cls_scale = DL_SCALE(p_cls->exponent);
+    T *raw_box = (T *)p_box->data;
+    T *raw_cls = (T *)p_cls->data;
+
+    float raw_thr_f = dl::math::inverse_sigmoid(conf_th);
+    T cls_thr = (T)std::floor(raw_thr_f / cls_scale);
+
+    for (int gy = 0; gy < grid_h; gy++) {
+        for (int gx = 0; gx < grid_w; gx++) {
+            int pix = gy * grid_w + gx;
+            int coff = pix * num_cls;
+            float max_sc = -1.0f;
+            int best_c = -1;
+            for (int c = 0; c < num_cls; c++) {
+                T rv = raw_cls[coff + c];
+                if (rv <= cls_thr) continue;
+                float sc = dl::math::sigmoid(dl::dequantize(rv, cls_scale));
+                if (sc > max_sc) { max_sc = sc; best_c = c; }
+            }
+            if (max_sc < conf_th || best_c < 0) continue;
+
+            int boff = pix * 4;
+            float dl_v = dl::dequantize(raw_box[boff + 0], box_scale);
+            float dt_v = dl::dequantize(raw_box[boff + 1], box_scale);
+            float dr_v = dl::dequantize(raw_box[boff + 2], box_scale);
+            float db_v = dl::dequantize(raw_box[boff + 3], box_scale);
+
+            float cx = (float)gx + 0.5f;
+            float cy = (float)gy + 0.5f;
+            int x1 = clamp_i((int)lrintf((((cx - dl_v) * stride) - border_left) * inv_sx), 0, img_w - 1);
+            int y1 = clamp_i((int)lrintf((((cy - dt_v) * stride) - border_top) * inv_sy), 0, img_h - 1);
+            int x2 = clamp_i((int)lrintf((((cx + dr_v) * stride) - border_left) * inv_sx), 0, img_w - 1);
+            int y2 = clamp_i((int)lrintf((((cy + db_v) * stride) - border_top) * inv_sy), 0, img_h - 1);
+            if (x2 - x1 < 2 || y2 - y1 < 2) continue;
+
+            maix_ai_det_t d;
+            memset(&d, 0, sizeof(d));
+            d.x = x1; d.y = y1; d.w = x2 - x1; d.h = y2 - y1;
+            d.class_id = best_c;
+            d.score = max_sc;
+            char fb[24];
+            strncpy(d.label, label_locked(best_c, fb, sizeof(fb)), sizeof(d.label) - 1);
+            cands.push_back(d);
+            if (cands.size() >= 64) return;
+        }
+    }
+}
+
 static int detect_locked(const uint16_t *rgb565, int w, int h,
                          float conf_th, float iou_th,
                          maix_ai_det_t *out_dets, int max_dets, float *out_infer_ms)
@@ -1204,6 +1341,90 @@ static int detect_locked(const uint16_t *rgb565, int w, int h,
         int n = run_builtin_detect_locked(MAIX_AI_MODEL_PEDESTRIAN, rgb565, w, h, conf_th, out_dets, max_dets, out_infer_ms);
         if (out_infer_ms) s_tml.last_ms = *out_infer_ms;
         return n;
+    }
+
+    /* Native ESP-DL multi-head YOLO11 / YOLO11-Pose / YOLO11-Seg / YOLO26 path */
+    if (s_tml.backend == MAIX_TINYML_BACKEND_ESPDL &&
+        s_tml.espdl_yolo != ESPDL_YOLO_NONE &&
+        s_tml.espdl_model && s_tml.espdl_preproc) {
+        dl::image::img_t img;
+        img.data = (void *)rgb565;
+        img.width = (uint16_t)w;
+        img.height = (uint16_t)h;
+        img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE;
+
+        int64_t t0 = esp_timer_get_time();
+        s_tml.espdl_preproc->preprocess(img);
+        s_tml.espdl_model->run(dl::RUNTIME_MODE_SINGLE_CORE);
+
+        int count = 0;
+        if ((s_tml.espdl_yolo == ESPDL_YOLO11_DETECT || s_tml.espdl_yolo == ESPDL_YOLO11_POSE) && s_tml.espdl_post) {
+            s_tml.espdl_post->clear_result();
+            s_tml.espdl_post->set_score_thr(conf_th);
+            s_tml.espdl_post->set_nms_thr(iou_th > 0.05f ? iou_th : 0.65f);
+            s_tml.espdl_post->postprocess();
+            auto &res = s_tml.espdl_post->get_result(w, h);
+            for (const auto &r : res) {
+                if (count >= max_dets) break;
+                if (r.box.size() < 4) continue;
+                int x1 = clamp_i(r.box[0], 0, w - 1);
+                int y1 = clamp_i(r.box[1], 0, h - 1);
+                int x2 = clamp_i(r.box[2], 0, w - 1);
+                int y2 = clamp_i(r.box[3], 0, h - 1);
+                if (x2 - x1 < 2 || y2 - y1 < 2) continue;
+                maix_ai_det_t &d = out_dets[count++];
+                memset(&d, 0, sizeof(d));
+                d.x = x1; d.y = y1; d.w = x2 - x1; d.h = y2 - y1;
+                d.class_id = r.category;
+                d.score = r.score;
+                char fb[24];
+                strncpy(d.label, label_locked(r.category, fb, sizeof(fb)), sizeof(d.label) - 1);
+                int kp_n = (int)r.keypoint.size();
+                if (kp_n > 34) kp_n = 34;
+                d.num_keypoints = kp_n / 2;
+                for (int i = 0; i < kp_n; i++) {
+                    d.keypoints[i] = r.keypoint[i];
+                }
+            }
+        } else if (s_tml.espdl_yolo == ESPDL_YOLO26_DETECT) {
+            dl::TensorBase *boxes[3] = {
+                s_tml.espdl_model->get_output("one2one_p3_box"),
+                s_tml.espdl_model->get_output("one2one_p4_box"),
+                s_tml.espdl_model->get_output("one2one_p5_box"),
+            };
+            dl::TensorBase *clss[3] = {
+                s_tml.espdl_model->get_output("one2one_p3_cls"),
+                s_tml.espdl_model->get_output("one2one_p4_cls"),
+                s_tml.espdl_model->get_output("one2one_p5_cls"),
+            };
+            static const int k_strides[3] = {8, 16, 32};
+            float inv_sx = s_tml.espdl_preproc->get_resize_scale_x(true);
+            float inv_sy = s_tml.espdl_preproc->get_resize_scale_y(true);
+            int bl = s_tml.espdl_preproc->get_border_left();
+            int bt = s_tml.espdl_preproc->get_border_top();
+            std::vector<maix_ai_det_t> cands;
+            cands.reserve(32);
+            for (int si = 0; si < 3; si++) {
+                if (!boxes[si] || !clss[si]) continue;
+                if (boxes[si]->dtype == dl::DATA_TYPE_INT8 && clss[si]->dtype == dl::DATA_TYPE_INT8) {
+                    decode_yolo26_stage<int8_t>(boxes[si], clss[si], k_strides[si], conf_th, bl, bt, inv_sx, inv_sy, w, h, cands);
+                } else if (boxes[si]->dtype == dl::DATA_TYPE_INT16 && clss[si]->dtype == dl::DATA_TYPE_INT16) {
+                    decode_yolo26_stage<int16_t>(boxes[si], clss[si], k_strides[si], conf_th, bl, bt, inv_sx, inv_sy, w, h, cands);
+                }
+            }
+            /* YOLO26 is NMS-free (one-to-one head): sort by score and keep top-K */
+            std::sort(cands.begin(), cands.end(), [](const maix_ai_det_t &a, const maix_ai_det_t &b) {
+                return a.score > b.score;
+            });
+            for (size_t i = 0; i < cands.size() && count < max_dets; i++) {
+                out_dets[count++] = cands[i];
+            }
+        }
+
+        float ms = (float)(esp_timer_get_time() - t0) / 1000.0f;
+        s_tml.last_ms = ms;
+        if (out_infer_ms) *out_infer_ms = ms;
+        return count;
     }
 
     if (!invoke_current_locked(nullptr, 0, rgb565, w, h, out_infer_ms)) return 0;

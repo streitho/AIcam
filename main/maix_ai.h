@@ -55,7 +55,7 @@ typedef struct {
     float score;
     char label[32];
     int num_keypoints;
-    int keypoints[10]; /* x0,y0, x1,y1, ... */
+    int keypoints[34]; /* Up to 17 COCO pose keypoints (x0,y0 .. x16,y16) or 5 face keypoints */
 } maix_ai_det_t;
 
 typedef struct {
