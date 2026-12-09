@@ -6,6 +6,7 @@
 #include "maix_filters.h"
 #include "maix_hw.h"
 #include "maix_py.h"
+#include "maix_radar.h"
 #include "maix_ui.h"
 #include "maix_usb.h"
 #include "maix_vec3d.h"
@@ -471,6 +472,7 @@ static esp_err_t h_app(httpd_req_t *req)
     else if (strcmp(b, "qr") == 0) maix_ui_set_app(MAIX_APP_QR);
     else if (strcmp(b, "line") == 0) maix_ui_set_app(MAIX_APP_LINE_EDGE);
     else if (strcmp(b, "vec3d") == 0) maix_ui_set_app(MAIX_APP_VEC3D);
+    else if (strcmp(b, "radar") == 0) maix_ui_set_app(MAIX_APP_RADAR);
     else if (strcmp(b, "audio") == 0) maix_ui_set_app(MAIX_APP_AUDIO);
     else if (strcmp(b, "ble") == 0) maix_ui_set_app(MAIX_APP_BLE);
     else if (strcmp(b, "network") == 0) maix_ui_set_app(MAIX_APP_NETWORK);
@@ -995,9 +997,17 @@ static esp_err_t h_network_post(httpd_req_t *req)
     cJSON *ap = cJSON_GetObjectItem(j, "ap");
     cJSON *ulan = cJSON_GetObjectItem(j, "usb_lan");
     cJSON *udrv = cJSON_GetObjectItem(j, "usb_drive");
+    cJSON *uhost = cJSON_GetObjectItem(j, "usb_host");
     if (cJSON_IsBool(ap)) maix_wifi_set_ap_enabled(cJSON_IsTrue(ap));
-    if (cJSON_IsBool(ulan)) maix_usb_set_lan_enabled(cJSON_IsTrue(ulan));
-    if (cJSON_IsBool(udrv)) maix_usb_set_drive_mode(cJSON_IsTrue(udrv));
+    if (cJSON_IsBool(ulan)) {
+        if (cJSON_IsTrue(ulan)) maix_radar_set_usb_pinned(false);
+        maix_usb_set_lan_enabled(cJSON_IsTrue(ulan));
+    }
+    if (cJSON_IsBool(udrv)) {
+        if (cJSON_IsTrue(udrv)) maix_radar_set_usb_pinned(false);
+        maix_usb_set_drive_mode(cJSON_IsTrue(udrv));
+    }
+    if (cJSON_IsBool(uhost)) maix_radar_set_usb_pinned(cJSON_IsTrue(uhost));
     cJSON_Delete(j);
 
     maix_usb_status_t ust;
@@ -1008,12 +1018,102 @@ static esp_err_t h_network_post(httpd_req_t *req)
     cJSON_AddBoolToObject(resp, "usb_lan_up", ust.lan_up);
     cJSON_AddStringToObject(resp, "usb_lan_ip", ust.lan_ip);
     cJSON_AddBoolToObject(resp, "usb_drive_exposed", ust.drive_exposed);
+    cJSON_AddBoolToObject(resp, "usb_host_mode", ust.usb_host_mode || maix_radar_is_usb_pinned());
     char *txt = cJSON_PrintUnformatted(resp);
     cJSON_Delete(resp);
     httpd_resp_set_type(req, "application/json");
     esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
     free(txt);
     return err;
+}
+
+static esp_err_t send_radar_json(httpd_req_t *req)
+{
+    maix_radar_state_t st;
+    maix_radar_get_state(&st);
+    static const char *const k_src_names[4] = { "none", "usb", "uart", "wifi" };
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddBoolToObject(r, "usb_host_enabled", st.usb_host_enabled);
+    cJSON_AddBoolToObject(r, "usb_host_pinned", st.usb_host_pinned);
+    cJSON_AddBoolToObject(r, "uart_enabled", st.uart_enabled);
+    cJSON_AddBoolToObject(r, "wifi_enabled", st.wifi_enabled);
+    cJSON_AddBoolToObject(r, "wifi_join_ap", st.wifi_join_ap);
+    cJSON_AddStringToObject(r, "wifi_host", st.wifi_host);
+    cJSON_AddNumberToObject(r, "wifi_port", st.wifi_port);
+    cJSON_AddStringToObject(r, "source", k_src_names[st.source <= MAIX_RADAR_SRC_WIFI ? st.source : 0]);
+    cJSON_AddStringToObject(r, "proto", mr60_proto_name(st.sample.proto));
+    cJSON_AddBoolToObject(r, "connected", st.connected);
+    cJSON_AddBoolToObject(r, "streaming", st.streaming);
+    cJSON_AddStringToObject(r, "model", st.sample.model);
+    cJSON_AddStringToObject(r, "fw_ver", st.sample.fw_ver);
+    cJSON_AddStringToObject(r, "node_name", st.sample.node_name);
+    cJSON_AddStringToObject(r, "node_ip", st.sample.node_ip);
+    cJSON_AddStringToObject(r, "usb_serial", st.usb_serial);
+    cJSON_AddStringToObject(r, "status", st.status);
+    cJSON_AddBoolToObject(r, "presence", st.sample.presence);
+    cJSON_AddBoolToObject(r, "fall", st.sample.fall);
+    cJSON_AddBoolToObject(r, "fall_latched", st.fall_latched);
+    cJSON_AddBoolToObject(r, "has_range_vel", st.sample.has_range_vel);
+    cJSON_AddNumberToObject(r, "dist_cm", st.sample.dist_cm);
+    cJSON_AddNumberToObject(r, "vel_cms", st.sample.vel_cms);
+    cJSON_AddNumberToObject(r, "energy", st.sample.energy);
+    cJSON_AddNumberToObject(r, "lux", st.sample.lux);
+    cJSON_AddNumberToObject(r, "lux_f", st.sample.lux_f);
+    cJSON_AddNumberToObject(r, "install_height_cm", st.sample.install_height_cm);
+    cJSON_AddNumberToObject(r, "height_threshold_cm", st.sample.height_threshold_cm);
+    cJSON_AddNumberToObject(r, "sensitivity", st.sample.sensitivity);
+    cJSON_AddNumberToObject(r, "hz", st.fps_hz);
+    cJSON_AddNumberToObject(r, "rad_frames", st.sample.rad_frames);
+    cJSON_AddNumberToObject(r, "log_lines", st.sample.log_lines);
+    cJSON_AddNumberToObject(r, "fall_events", st.sample.fall_events);
+    char *txt = cJSON_PrintUnformatted(r);
+    cJSON_Delete(r);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_radar_get(httpd_req_t *req)
+{
+    return send_radar_json(req);
+}
+
+static esp_err_t h_radar_post(httpd_req_t *req)
+{
+    char *body = read_req_body(req, 384);
+    if (body) {
+        cJSON *j = cJSON_Parse(body);
+        free(body);
+        if (j) {
+            cJSON *uh = cJSON_GetObjectItem(j, "usb_host");
+            if (cJSON_IsBool(uh)) maix_radar_set_usb_pinned(cJSON_IsTrue(uh));
+            cJSON *cf = cJSON_GetObjectItem(j, "clear_fall");
+            if (cJSON_IsTrue(cf)) maix_radar_clear_fall();
+            cJSON *rc = cJSON_GetObjectItem(j, "reconnect");
+            if (cJSON_IsTrue(rc)) maix_radar_request_reconnect();
+            cJSON *rx = cJSON_GetObjectItem(j, "uart_rx");
+            cJSON *tx = cJSON_GetObjectItem(j, "uart_tx");
+            if (cJSON_IsNumber(rx) && cJSON_IsNumber(tx)) {
+                cJSON *bd = cJSON_GetObjectItem(j, "baud");
+                maix_radar_open_uart(rx->valueint, tx->valueint, cJSON_IsNumber(bd) ? bd->valueint : 115200);
+            }
+            cJSON *we = cJSON_GetObjectItem(j, "wifi_enable");
+            cJSON *wh = cJSON_GetObjectItem(j, "wifi_host");
+            cJSON *wp = cJSON_GetObjectItem(j, "wifi_port");
+            cJSON *ja = cJSON_GetObjectItem(j, "join_ap");
+            if (cJSON_IsBool(we) && !cJSON_IsTrue(we)) {
+                maix_radar_close_wifi();
+            } else if ((cJSON_IsBool(we) && cJSON_IsTrue(we)) || cJSON_IsString(wh) || cJSON_IsBool(ja)) {
+                const char *host = cJSON_IsString(wh) ? wh->valuestring : NULL;
+                uint16_t port = cJSON_IsNumber(wp) ? (uint16_t)wp->valueint : MR60_ESPHOME_API_PORT;
+                bool join_ap = cJSON_IsTrue(ja);
+                maix_radar_open_wifi(host, port, join_ap);
+            }
+            cJSON_Delete(j);
+        }
+    }
+    return send_radar_json(req);
 }
 
 /* Dedicated Port 81 MJPEG Streamer */
@@ -1096,6 +1196,8 @@ esp_err_t maix_web_start(void)
         {"/api/tinyml/unload",     HTTP_POST, h_tinyml_unload,  NULL},
         {"/api/tinyml/upload",     HTTP_POST, h_tinyml_upload,  NULL},
         {"/api/network",           HTTP_POST, h_network_post,   NULL},
+        {"/api/radar",             HTTP_GET,  h_radar_get,      NULL},
+        {"/api/radar",             HTTP_POST, h_radar_post,     NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(s_srv_ide, &uris[i]);

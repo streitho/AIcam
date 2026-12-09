@@ -464,12 +464,30 @@ void maix_hw_seed_default_scripts(void)
         "        img.draw_string(6, 6, f'RAW[{len(out)}] {out[:3]}', image.COLOR_CYAN)\n"
         "    disp.show(img)\n";
 
+    static const char *k_radar =
+        "from maix import camera, display, image, radar, app\n"
+        "\n"
+        "cam = camera.Camera(320, 240)\n"
+        "disp = display.Display()\n"
+        "radar.open()  # Switch USB 2.0 OTG to MR60FDA2 60GHz Radar Host\n"
+        "while not app.need_exit():\n"
+        "    img = cam.read()\n"
+        "    r = radar.read()\n"
+        "    col = image.COLOR_RED if r['fall'] else (image.COLOR_GREEN if r['presence'] else image.COLOR_CYAN)\n"
+        "    img.draw_string(44, 8, f\"{r['model']} {'HUMAN' if r['presence'] else 'CLEAR'} {r['dist_cm']}cm\", col)\n"
+        "    img.draw_string(44, 24, f\"Vel:{r['vel_cms']:+d}cm/s E:{r['energy']} Lux:{r['lux']}\", image.COLOR_WHITE)\n"
+        "    if r['fall']:\n"
+        "        img.draw_rect(48, 96, 224, 32, image.COLOR_RED, 2)\n"
+        "        img.draw_string(64, 106, 'FALL DETECTED!', image.COLOR_RED)\n"
+        "    disp.show(img)\n";
+
     if (s_spiffs_mounted) {
         write_if_missing(MAIX_SPIFFS_ROOT "/hello_vision.py", k_hello);
         write_if_missing(MAIX_SPIFFS_ROOT "/face_ai_demo.py", k_face);
         write_if_missing(MAIX_SPIFFS_ROOT "/color_blobs.py", k_blobs);
         write_if_missing(MAIX_SPIFFS_ROOT "/line_follower.py", k_line);
         write_if_missing(MAIX_SPIFFS_ROOT "/tinyml_demo.py", k_tinyml);
+        write_if_missing(MAIX_SPIFFS_ROOT "/radar_60ghz_demo.py", k_radar);
     }
     if (s_sd_mounted) {
         write_if_missing(MAIX_SD_ROOT "/scripts/hello_vision.py", k_hello);
@@ -477,5 +495,6 @@ void maix_hw_seed_default_scripts(void)
         write_if_missing(MAIX_SD_ROOT "/scripts/color_blobs.py", k_blobs);
         write_if_missing(MAIX_SD_ROOT "/scripts/line_follower.py", k_line);
         write_if_missing(MAIX_SD_ROOT "/scripts/tinyml_demo.py", k_tinyml);
+        write_if_missing(MAIX_SD_ROOT "/scripts/radar_60ghz_demo.py", k_radar);
     }
 }

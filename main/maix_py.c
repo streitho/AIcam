@@ -6,6 +6,7 @@
 #include "maix_cv.h"
 #include "maix_filters.h"
 #include "maix_hw.h"
+#include "maix_radar.h"
 #include "maix_wifi.h"
 #include "pocketpy.h"
 
@@ -980,6 +981,78 @@ static bool fn_ble_volume(int argc, py_StackRef argv)
     return true;
 }
 
+static bool fn_radar_open(int argc, py_StackRef argv)
+{
+    bool en = (argc >= 1) ? py_tobool(py_arg(0)) : true;
+    if (!en) {
+        maix_radar_close_uart();
+        maix_radar_close_wifi();
+    }
+    maix_radar_set_usb_pinned(en);
+    py_newbool(py_retval(), true);
+    return true;
+}
+
+static bool fn_radar_open_uart(int argc, py_StackRef argv)
+{
+    if (argc < 2) return ValueError("radar.open_uart(rx_pin, tx_pin, baud=115200)");
+    int rx = (int)py_toint(py_arg(0));
+    int tx = (int)py_toint(py_arg(1));
+    int baud = (argc >= 3) ? (int)py_toint(py_arg(2)) : 115200;
+    py_newbool(py_retval(), maix_radar_open_uart(rx, tx, baud) == ESP_OK);
+    return true;
+}
+
+static bool fn_radar_open_wifi(int argc, py_StackRef argv)
+{
+    const char *host = (argc >= 1) ? py_tostr(py_arg(0)) : MR60_ESPHOME_DEFAULT_AP_IP;
+    int port = (argc >= 2) ? (int)py_toint(py_arg(1)) : MR60_ESPHOME_API_PORT;
+    bool join_ap = (argc >= 3) ? py_tobool(py_arg(2)) : false;
+    py_newbool(py_retval(), maix_radar_open_wifi(host, (uint16_t)port, join_ap) == ESP_OK);
+    return true;
+}
+
+static bool fn_radar_close_wifi(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_radar_close_wifi();
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_radar_clear_fall(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_radar_clear_fall();
+    py_newnone(py_retval());
+    return true;
+}
+
+static bool fn_radar_read(int argc, py_StackRef argv)
+{
+    (void)argc; (void)argv;
+    maix_radar_state_t st;
+    maix_radar_get_state(&st);
+    py_newlist(py_retval());
+    py_newbool(py_r0(), st.streaming);                       py_list_append(py_retval(), py_r0());
+    py_newbool(py_r0(), st.sample.presence);                 py_list_append(py_retval(), py_r0());
+    py_newbool(py_r0(), st.sample.fall || st.fall_latched);  py_list_append(py_retval(), py_r0());
+    py_newint(py_r0(), st.sample.dist_cm);                   py_list_append(py_retval(), py_r0());
+    py_newint(py_r0(), st.sample.vel_cms);                   py_list_append(py_retval(), py_r0());
+    py_newint(py_r0(), st.sample.energy);                    py_list_append(py_retval(), py_r0());
+    py_newint(py_r0(), st.sample.lux);                       py_list_append(py_retval(), py_r0());
+    py_newfloat(py_r0(), st.fps_hz);                         py_list_append(py_retval(), py_r0());
+    py_newstr(py_r0(), st.sample.model);                     py_list_append(py_retval(), py_r0());
+    py_newstr(py_r0(), st.status);                           py_list_append(py_retval(), py_r0());
+    py_newstr(py_r0(), mr60_proto_name(st.sample.proto));    py_list_append(py_retval(), py_r0());
+    py_newfloat(py_r0(), st.sample.lux_f);                   py_list_append(py_retval(), py_r0());
+    py_newint(py_r0(), st.sample.install_height_cm);         py_list_append(py_retval(), py_r0());
+    py_newint(py_r0(), st.sample.height_threshold_cm);       py_list_append(py_retval(), py_r0());
+    py_newint(py_r0(), st.sample.sensitivity);               py_list_append(py_retval(), py_r0());
+    py_newstr(py_r0(), st.sample.node_ip);                   py_list_append(py_retval(), py_r0());
+    return true;
+}
+
 /* MaixPy v4 Python compatibility shim loaded into `maix` module */
 static const char *k_maix_bootstrap_py =
     "import _maix\n"
@@ -1210,6 +1283,21 @@ static const char *k_maix_bootstrap_py =
     "    def is_connected(self): return _maix.ble_connected()\n"
     "    def set_volume(self, vol): return _maix.ble_volume(int(vol))\n"
     "\n"
+    "class _RadarMod:\n"
+    "    def open(self): return _maix.radar_open(True)\n"
+    "    def close(self): return _maix.radar_open(False)\n"
+    "    def open_uart(self, rx, tx, baud=115200): return _maix.radar_open_uart(int(rx), int(tx), int(baud))\n"
+    "    def open_wifi(self, host='192.168.4.1', port=6053, join_ap=False): return _maix.radar_open_wifi(str(host), int(port), bool(join_ap))\n"
+    "    def close_wifi(self): _maix.radar_close_wifi()\n"
+    "    def clear_fall(self): _maix.radar_clear_fall()\n"
+    "    def read(self):\n"
+    "        r = _maix.radar_read()\n"
+    "        return {'streaming': r[0], 'presence': r[1], 'fall': r[2], 'dist_cm': r[3],\n"
+    "                'vel_cms': r[4], 'energy': r[5], 'lux': r[6], 'hz': r[7],\n"
+    "                'model': r[8], 'status': r[9], 'proto': r[10], 'lux_f': r[11],\n"
+    "                'install_height_cm': r[12], 'height_threshold_cm': r[13],\n"
+    "                'sensitivity': r[14], 'ip': r[15]}\n"
+    "\n"
     "camera = _CameraMod()\n"
     "display = _DisplayMod()\n"
     "image = _ImageMod()\n"
@@ -1220,7 +1308,8 @@ static const char *k_maix_bootstrap_py =
     "sys = _SysMod()\n"
     "gpio = _GpioMod()\n"
     "audio = _AudioMod()\n"
-    "ble = _BleMod()\n";
+    "ble = _BleMod()\n"
+    "radar = _RadarMod()\n";
 
 static void register_maix_modules(void)
 {
@@ -1272,6 +1361,12 @@ static void register_maix_modules(void)
     py_bindfunc(m, "ble_status",    fn_ble_status);
     py_bindfunc(m, "ble_connected", fn_ble_connected);
     py_bindfunc(m, "ble_volume",    fn_ble_volume);
+    py_bindfunc(m, "radar_open",      fn_radar_open);
+    py_bindfunc(m, "radar_open_uart", fn_radar_open_uart);
+    py_bindfunc(m, "radar_open_wifi", fn_radar_open_wifi);
+    py_bindfunc(m, "radar_close_wifi",fn_radar_close_wifi);
+    py_bindfunc(m, "radar_clear_fall",fn_radar_clear_fall);
+    py_bindfunc(m, "radar_read",      fn_radar_read);
     py_bindfunc(m, "flt_gaussian",  fn_flt_gaussian);
     py_bindfunc(m, "flt_mean",      fn_flt_mean);
     py_bindfunc(m, "flt_median",    fn_flt_median);

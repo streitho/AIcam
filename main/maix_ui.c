@@ -7,6 +7,7 @@
 #include "maix_filters.h"
 #include "maix_hw.h"
 #include "maix_py.h"
+#include "maix_radar.h"
 #include "maix_usb.h"
 #include "maix_vec3d.h"
 #include "maix_wifi.h"
@@ -83,6 +84,12 @@ static lv_obj_t *s_lbl_net_usb_lan_s = NULL;
 static lv_obj_t *s_btn_net_usb_drv = NULL;
 static lv_obj_t *s_lbl_net_usb_drv_t = NULL;
 static lv_obj_t *s_lbl_net_usb_drv_s = NULL;
+static lv_obj_t *s_btn_net_usb_host = NULL;
+static lv_obj_t *s_lbl_net_usb_host_t = NULL;
+static lv_obj_t *s_lbl_net_usb_host_s = NULL;
+static lv_obj_t *s_btn_net_radar_wifi = NULL;
+static lv_obj_t *s_lbl_net_radar_wifi_t = NULL;
+static lv_obj_t *s_lbl_net_radar_wifi_s = NULL;
 static lv_obj_t *s_scr_live = NULL;
 static lv_obj_t *s_img_live = NULL;
 static lv_obj_t *s_lbl_live_hud = NULL;
@@ -127,6 +134,7 @@ const char *maix_ui_app_name(maix_app_id_t app)
     case MAIX_APP_QR:          return "QR Scanner";
     case MAIX_APP_LINE_EDGE:   return "Line/Edge";
     case MAIX_APP_VEC3D:       return "3D Vector";
+    case MAIX_APP_RADAR:       return "60GHz Radar";
     case MAIX_APP_PY_APPS:     return "Py Apps";
     case MAIX_APP_PY_LIVE:     return "MaixPy";
     case MAIX_APP_AUDIO:       return "Audio Mic";
@@ -188,8 +196,10 @@ static void update_network_btn_ui(void)
     maix_usb_status_t ust;
     maix_usb_get_status(&ust);
     bool ap = maix_wifi_is_ap_enabled();
+    bool uhost = ust.usb_host_mode || maix_radar_is_usb_pinned();
     uint32_t sig = ((uint32_t)ap << 0) | ((uint32_t)ust.lan_enabled << 1) |
-                   ((uint32_t)ust.usb_attached << 2) | ((uint32_t)ust.drive_exposed << 3);
+                   ((uint32_t)ust.usb_attached << 2) | ((uint32_t)ust.drive_exposed << 3) |
+                   ((uint32_t)uhost << 4);
     if (sig == s_last_sig) return;
     s_last_sig = sig;
 
@@ -197,8 +207,8 @@ static void update_network_btn_ui(void)
     char sub[64];
     snprintf(sub, sizeof(sub), "AP:%s | USB:%s%s",
              ap ? "ON" : "OFF",
-             ust.lan_enabled ? (ust.usb_attached ? "LAN!" : "LAN") : "OFF",
-             ust.drive_exposed ? "+DRV" : "");
+             uhost ? "HOST" : (ust.lan_enabled ? (ust.usb_attached ? "LAN!" : "LAN") : "OFF"),
+             (!uhost && ust.drive_exposed) ? "+DRV" : "");
     lv_label_set_text(s_lbl_network_sub, sub);
     uint32_t col = (ap || ust.lan_up || ust.drive_exposed) ? 0x0F5132 : 0x2D2A32;
     lv_obj_set_style_bg_color(s_btn_network, lv_color_hex(col), 0);
@@ -248,6 +258,30 @@ static void refresh_network_screen_ui(void)
                           ust.drive_exposed ? "Mounted as External Drives" : "Tap to expose P4 + SD to PC");
         lv_obj_set_style_bg_color(s_btn_net_usb_drv, lv_color_hex(ust.drive_exposed ? 0x7C2D12 : 0x2D2A32), 0);
     }
+
+    bool uhost = maix_radar_is_usb_pinned() || ust.usb_host_mode;
+    if (s_btn_net_usb_host && s_lbl_net_usb_host_t && s_lbl_net_usb_host_s) {
+        lv_label_set_text(s_lbl_net_usb_host_t,
+                          uhost ? "USB Host (60GHz Radar): ON" : "USB Host (60GHz Radar): OFF");
+        lv_label_set_text(s_lbl_net_usb_host_s,
+                          uhost ? "MR60FDA2 ESPHome on USB 2.0" : "Switch USB 2.0 port to Radar Host");
+        lv_obj_set_style_bg_color(s_btn_net_usb_host, lv_color_hex(uhost ? 0x065F46 : 0x2D2A32), 0);
+    }
+
+    maix_radar_state_t rst;
+    maix_radar_get_state(&rst);
+    if (s_btn_net_radar_wifi && s_lbl_net_radar_wifi_t && s_lbl_net_radar_wifi_s) {
+        lv_label_set_text(s_lbl_net_radar_wifi_t,
+                          rst.wifi_enabled ? "Wi-Fi API (60GHz Radar): ON" : "Wi-Fi API (60GHz Radar): OFF");
+        char wsub[48];
+        if (rst.wifi_enabled) {
+            snprintf(wsub, sizeof(wsub), "API %s:%u", rst.wifi_host, (unsigned)rst.wifi_port);
+        } else {
+            snprintf(wsub, sizeof(wsub), "ESPHome :6053 (keeps USB-LAN ON)");
+        }
+        lv_label_set_text(s_lbl_net_radar_wifi_s, wsub);
+        lv_obj_set_style_bg_color(s_btn_net_radar_wifi, lv_color_hex(rst.wifi_enabled ? 0x0E5A48 : 0x2D2A32), 0);
+    }
 }
 
 static void on_network_action_click(lv_event_t *e)
@@ -256,9 +290,26 @@ static void on_network_action_click(lv_event_t *e)
     if (act == 0) {
         maix_wifi_set_ap_enabled(!maix_wifi_is_ap_enabled());
     } else if (act == 1) {
+        maix_radar_set_usb_pinned(false);
         maix_usb_set_lan_enabled(!maix_usb_is_lan_enabled());
     } else if (act == 2) {
+        maix_radar_set_usb_pinned(false);
         maix_usb_set_drive_mode(!maix_usb_is_drive_exposed());
+    } else if (act == 3) {
+        maix_radar_set_usb_pinned(!maix_radar_is_usb_pinned());
+    } else if (act == 4) {
+        if (maix_radar_is_wifi_enabled()) {
+            maix_radar_close_wifi();
+        } else {
+            maix_radar_state_t rst;
+            maix_wifi_status_t wst;
+            maix_radar_get_state(&rst);
+            maix_wifi_get_status(&wst);
+            bool has_lan_host = (rst.wifi_host[0] && strcmp(rst.wifi_host, MR60_ESPHOME_DEFAULT_AP_IP) != 0);
+            bool join_ap = !(wst.sta_connected && has_lan_host);
+            maix_radar_open_wifi(has_lan_host ? rst.wifi_host : MR60_ESPHOME_DEFAULT_AP_IP,
+                                 MR60_ESPHOME_API_PORT, join_ap);
+        }
     } else if (act == -1) {
         maix_ui_set_app(MAIX_APP_LAUNCHER);
         return;
@@ -450,6 +501,19 @@ static void on_live_action_click(lv_event_t *e)
                      nxt == MAIX_VEC3D_MODE_VIEW ? "3D VIEW (Wheel=Orbit)" : "SCAN (Move cam for 3D)");
             s_cam_toast_until_us = esp_timer_get_time() + 1400000LL;
         }
+    } else if (app == MAIX_APP_RADAR) {
+        if (act_indev && act_indev == s_indev_btn) {
+            /* Top side button (GPIO 3): Clear latched Fall Alarm */
+            maix_radar_clear_fall();
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "Cleared Fall Alarm");
+            s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+        } else {
+            /* Top wheel press (GPIO 2): Cycle Fusion HUD -> Polar Scope -> Waveforms */
+            s_sub_mode = (s_sub_mode + 1) % MAIX_RADAR_VIEW_COUNT;
+            static const char *const k_vnames[3] = { "Cam + Radar HUD", "60GHz Polar Scope", "Live Waveforms" };
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "View: %s", k_vnames[s_sub_mode]);
+            s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+        }
     } else if (app == MAIX_APP_AUDIO) {
         char path[96];
         snprintf(path, sizeof(path), "%s/%s", maix_hw_storage_root(),
@@ -608,6 +672,31 @@ static void on_live_key(lv_event_t *e)
                 snprintf(s_cam_toast, sizeof(s_cam_toast), "Top-N Nodes: %d", maix_vec3d_get_target_nodes());
                 s_cam_toast_until_us = esp_timer_get_time() + 1000000LL;
             }
+        }
+    } else if (s_cur_app == MAIX_APP_RADAR) {
+        if (act_indev && act_indev == s_indev_btn) {
+            if (key == LV_KEY_LEFT) {
+                /* Middle side button (GPIO 4): Re-probe USB MR60FDA2 */
+                maix_radar_request_reconnect();
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "USB Re-probing MR60FDA2...");
+                s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+            } else if (key == LV_KEY_RIGHT) {
+                /* Lower side button (GPIO 5): Save Radar/Fusion JPEG snapshot */
+                char path[96] = {0};
+                if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved Radar Snapshot!");
+                } else {
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Snapshot failed");
+                }
+                s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+            }
+        } else {
+            /* Top rotary wheel: Adjust Radar Range Scale (1.5m <-> 3.0m <-> 6.0m) */
+            int cm = maix_radar_get_scale_cm();
+            if (key == LV_KEY_RIGHT || key == LV_KEY_UP) cm = maix_radar_step_scale(+1);
+            else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) cm = maix_radar_step_scale(-1);
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "Radar Scale: %.1f m", cm / 100.0f);
+            s_cam_toast_until_us = esp_timer_get_time() + 1000000LL;
         }
     }
 }
@@ -810,6 +899,7 @@ static void build_launcher_screen(void)
         {"QR Scanner",    "Finder + CommProtocol",  MAIX_APP_QR,        0x3B3355},
         {"Line / Edge",   "Follower / Sobel / Mot", MAIX_APP_LINE_EDGE, 0x2B4162},
         {"3D Vector SfM", "2nd-Deriv -> 3D ThreeJS", MAIX_APP_VEC3D,    0x1B4965},
+        {"60GHz Radar",   "MR60FDA2 Scope+Cam HUD", MAIX_APP_RADAR,     0x0E5A48},
         {"Py Apps",       "Run MaixPy v4 Scripts",  MAIX_APP_PY_APPS,   0x1E4620},
         {"Audio Mic",     "PDM VU + WAV Recorder",  MAIX_APP_AUDIO,     0x513252},
         {"Bluetooth LE",  "C6 BLE Scan / Pair / LEA", MAIX_APP_BLE,     0x1A365D},
@@ -917,7 +1007,35 @@ static void build_network_screen(void)
     lv_obj_set_style_text_font(s_lbl_net_usb_drv_s, &lv_font_montserrat_12, 0);
     lv_obj_add_event_cb(s_btn_net_usb_drv, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)2);
 
-    /* 4. Back */
+    /* 4. USB Host Mode for 60GHz MR60FDA2 Radar on USB 2.0 OTG */
+    s_btn_net_usb_host = lv_button_create(s_scr_network);
+    lv_obj_set_width(s_btn_net_usb_host, 224);
+    style_btn(s_btn_net_usb_host, 0x2D2A32);
+    lv_obj_set_flex_flow(s_btn_net_usb_host, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_btn_net_usb_host, 2, 0);
+    s_lbl_net_usb_host_t = lv_label_create(s_btn_net_usb_host);
+    lv_obj_set_style_text_color(s_lbl_net_usb_host_t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_lbl_net_usb_host_t, &lv_font_montserrat_14, 0);
+    s_lbl_net_usb_host_s = lv_label_create(s_btn_net_usb_host);
+    lv_obj_set_style_text_color(s_lbl_net_usb_host_s, lv_color_hex(0xB8C7E0), 0);
+    lv_obj_set_style_text_font(s_lbl_net_usb_host_s, &lv_font_montserrat_12, 0);
+    lv_obj_add_event_cb(s_btn_net_usb_host, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)3);
+
+    /* 5. Wi-Fi ESPHome Native API (:6053) for Seeed MR60FDA2 V2.1 */
+    s_btn_net_radar_wifi = lv_button_create(s_scr_network);
+    lv_obj_set_width(s_btn_net_radar_wifi, 224);
+    style_btn(s_btn_net_radar_wifi, 0x2D2A32);
+    lv_obj_set_flex_flow(s_btn_net_radar_wifi, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_btn_net_radar_wifi, 2, 0);
+    s_lbl_net_radar_wifi_t = lv_label_create(s_btn_net_radar_wifi);
+    lv_obj_set_style_text_color(s_lbl_net_radar_wifi_t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_lbl_net_radar_wifi_t, &lv_font_montserrat_14, 0);
+    s_lbl_net_radar_wifi_s = lv_label_create(s_btn_net_radar_wifi);
+    lv_obj_set_style_text_color(s_lbl_net_radar_wifi_s, lv_color_hex(0xB8C7E0), 0);
+    lv_obj_set_style_text_font(s_lbl_net_radar_wifi_s, &lv_font_montserrat_12, 0);
+    lv_obj_add_event_cb(s_btn_net_radar_wifi, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)4);
+
+    /* 5. Back */
     lv_obj_t *back = lv_button_create(s_scr_network);
     lv_obj_set_width(back, 224);
     style_btn(back, 0x3D2645);
@@ -1117,6 +1235,7 @@ static void apply_screen_switch_locked(maix_app_id_t target)
     }
     s_cur_app = target;
     s_sub_mode = 0;
+    maix_radar_set_app_active(target == MAIX_APP_RADAR);
 
     if (target == MAIX_APP_LAUNCHER) {
         lv_group_set_editing(s_grp, false);
@@ -1772,6 +1891,40 @@ static void vision_worker_task(void *arg)
                 } else {
                     snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
                              "N:%d E:%d 3D:%.0f%% | ENC=View", vst.node_count, vst.edge_count, vst.depth_ready_pct);
+                }
+            }
+        } else if (app == MAIX_APP_RADAR) {
+            maix_radar_view_t rv = (maix_radar_view_t)(s_sub_mode % MAIX_RADAR_VIEW_COUNT);
+            maix_radar_render_frame(s_work_320, rv);
+            if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
+            } else {
+                maix_radar_state_t rst;
+                maix_radar_get_state(&rst);
+                if (rst.sample.fall || rst.fall_latched) {
+                    if (rst.sample.has_range_vel) {
+                        snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                                 "FALL ALARM! %ldcm | B1=Clear", (long)rst.sample.dist_cm);
+                    } else {
+                        snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                                 "FALL ALARM! %.1flx | B1=Clear", (double)rst.sample.lux_f);
+                    }
+                } else if (rst.streaming) {
+                    if (rst.sample.has_range_vel) {
+                        snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                                 "%s %ldcm %+ldcm/s | ENC=View",
+                                 rst.sample.presence ? "HUMAN" : "CLEAR",
+                                 (long)rst.sample.dist_cm, (long)rst.sample.vel_cms);
+                    } else {
+                        snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                                 "%s  %.1flx | ENC=View",
+                                 rst.sample.presence ? "HUMAN" : "CLEAR",
+                                 (double)rst.sample.lux_f);
+                    }
+                } else {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                             rst.wifi_enabled ? "MR60FDA2 WiFi-API | ENC=View"
+                                              : "MR60FDA2 USB-OTG | ENC=View");
                 }
             }
         }

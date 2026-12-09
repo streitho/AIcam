@@ -11,6 +11,7 @@ idf_component_register(
         "maix_cv.c"
         "maix_filters.c"
         "maix_vec3d.c"
+        "maix_radar.c"
         "maix_ai.cpp"
         "maix_tflm.cpp"
         "maix_py.c"
@@ -22,6 +23,7 @@ idf_component_register(
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation -Wno-stringop-truncation)
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=hcd_port_command")
 
 set_source_files_properties(
     "pocketpy.c"

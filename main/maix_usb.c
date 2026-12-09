@@ -24,6 +24,9 @@
 #include "tinyusb_msc.h"
 #include "tinyusb_net.h"
 #include "wear_levelling.h"
+#include "hal/usb_dwc_hal.h"
+#include "hal/usb_dwc_ll.h"
+#include "soc/usb_utmi_struct.h"
 
 #ifndef CONFIG_WL_SECTOR_SIZE
 #define CONFIG_WL_SECTOR_SIZE 4096
@@ -52,6 +55,33 @@ static sd_pwr_ctrl_handle_t s_sd_ldo = NULL;
 static sdmmc_card_t *s_sd_card = NULL;
 static tinyusb_msc_storage_handle_t s_msc_p4 = NULL;
 static tinyusb_msc_storage_handle_t s_msc_sd = NULL;
+static bool s_tusb_installed = false;
+
+/* Keep ESP32-P4 HS OTG root port at Full-Speed (12 Mbps) ONLY while in USB Host mode
+ * so Full-Speed devices (like XIAO ESP32-C6 MR60FDA2 303a:1001) work both directly AND
+ * behind USB 2.0 hubs (IDF 5.5 has no HS->FS Transaction Translator). TinyUSB Device
+ * mode never calls hcd_port_command, so Device LAN/MSC stays 480 Mbps High-Speed. */
+static void usb_host_force_fs_utmi(void)
+{
+    usb_dwc_dev_t *hw = &USB_DWC_HS;
+    usb_dwc_ll_hcfg_set_fsls_supp_only(hw);
+    hw->hcfg_reg.fslspclksel = 0;
+    usb_dwc_hfir_reg_t hfir = { .val = hw->hfir_reg.val };
+    hfir.hfirrldctrl = 0;
+    hfir.frint = 29999;
+    hw->hfir_reg.val = hfir.val;
+    USB_UTMI.fc_06.det_fseop_en = 1;
+    USB_UTMI.fc_06.pre_hphy_lsie = 1;
+}
+
+esp_err_t __real_hcd_port_command(void *port, int command);
+esp_err_t __wrap_hcd_port_command(void *port, int command)
+{
+    if (s_st.usb_host_mode && command == 0) usb_host_force_fs_utmi(); /* POWER_ON */
+    esp_err_t e = __real_hcd_port_command(port, command);
+    if (s_st.usb_host_mode && command == 2) usb_host_force_fs_utmi(); /* RESET */
+    return e;
+}
 
 static void mkdir_p_usb(const char *path)
 {
@@ -63,7 +93,9 @@ static void mkdir_p_usb(const char *path)
 
 static void update_status_str_locked(void)
 {
-    if (s_st.drive_exposed && s_st.lan_enabled) {
+    if (s_st.usb_host_mode) {
+        snprintf(s_st.status, sizeof(s_st.status), "USB Host Mode (60GHz Radar)");
+    } else if (s_st.drive_exposed && s_st.lan_enabled) {
         snprintf(s_st.status, sizeof(s_st.status), "USB LAN (%s) + Drive", s_st.lan_ip);
     } else if (s_st.drive_exposed) {
         snprintf(s_st.status, sizeof(s_st.status), "USB External Drive (%s%s)",
@@ -367,6 +399,45 @@ static void init_msc_luns(void)
     }
 }
 
+static esp_err_t start_tinyusb_device_stack(void)
+{
+    if (s_tusb_installed) return ESP_OK;
+
+    tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG(tusb_device_event_cb);
+    esp_err_t err = tinyusb_driver_install(&tusb_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tinyusb_driver_install failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    s_tusb_installed = true;
+
+    tinyusb_net_config_t net_cfg = {
+        .on_recv_callback = tusb_net_rx_cb,
+        .free_tx_buffer = tusb_net_free_tx_cb,
+        .on_init_callback = tusb_net_init_cb,
+        .user_context = NULL,
+    };
+    memcpy(net_cfg.mac_addr, s_usb_mac, 6);
+    err = tinyusb_net_init(&net_cfg);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "tinyusb_net_init failed: %s", esp_err_to_name(err));
+    } else {
+        tud_network_link_state(s_rhport, s_st.lan_enabled);
+    }
+    return ESP_OK;
+}
+
+static void stop_tinyusb_device_stack(void)
+{
+    if (!s_tusb_installed) return;
+    tinyusb_net_deinit();
+    esp_err_t err = tinyusb_driver_uninstall();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "tinyusb_driver_uninstall: %s", esp_err_to_name(err));
+    }
+    s_tusb_installed = false;
+}
+
 esp_err_t maix_usb_init(void)
 {
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
@@ -381,27 +452,10 @@ esp_err_t maix_usb_init(void)
         ESP_LOGE(TAG, "init_usb_netif failed: %s", esp_err_to_name(err));
     }
 
-    /* 3. Install TinyUSB on ESP32-P4 High-Speed USB 2.0 Data port */
-    tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG(tusb_device_event_cb);
-    err = tinyusb_driver_install(&tusb_cfg);
+    /* 3. Install TinyUSB Device stack + CDC-NCM on High-Speed USB 2.0 Data port */
+    err = start_tinyusb_device_stack();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "tinyusb_driver_install failed: %s", esp_err_to_name(err));
         return err;
-    }
-
-    /* 4. Initialize TinyUSB CDC-NCM network class */
-    tinyusb_net_config_t net_cfg = {
-        .on_recv_callback = tusb_net_rx_cb,
-        .free_tx_buffer = tusb_net_free_tx_cb,
-        .on_init_callback = tusb_net_init_cb,
-        .user_context = NULL,
-    };
-    memcpy(net_cfg.mac_addr, s_usb_mac, 6);
-    err = tinyusb_net_init(&net_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "tinyusb_net_init failed: %s", esp_err_to_name(err));
-    } else {
-        tud_network_link_state(s_rhport, s_st.lan_enabled);
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -424,10 +478,10 @@ esp_err_t maix_usb_set_lan_enabled(bool enable)
     update_status_str_locked();
     xSemaphoreGive(s_lock);
 
-    if (s_st.initialized) {
+    if (s_st.initialized && s_tusb_installed) {
         tud_network_link_state(s_rhport, enable);
     }
-    if (s_usb_netif) {
+    if (s_usb_netif && !s_st.usb_host_mode) {
         if (enable) {
             esp_netif_action_connected(s_usb_netif, NULL, 0, NULL);
             esp_netif_dhcps_start(s_usb_netif);
@@ -488,6 +542,46 @@ esp_err_t maix_usb_set_drive_mode(bool expose_to_usb)
 bool maix_usb_is_drive_exposed(void) { return s_st.drive_exposed; }
 bool maix_usb_is_sd_local(void) { return s_st.sd_drive_ready && s_st.sd_local_mounted; }
 bool maix_usb_is_p4_local(void) { return s_st.p4_drive_ready && s_st.p4_local_mounted; }
+bool maix_usb_is_host_mode(void) { return s_st.usb_host_mode; }
+
+esp_err_t maix_usb_acquire_host_phy(bool enable_host)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    if (enable_host == s_st.usb_host_mode) return ESP_OK;
+
+    if (enable_host) {
+        /* Return external drives to local P4 mount before detaching TinyUSB Device */
+        if (s_st.drive_exposed) {
+            maix_usb_set_drive_mode(false);
+        }
+        if (s_usb_netif) {
+            esp_netif_dhcps_stop(s_usb_netif);
+            esp_netif_action_disconnected(s_usb_netif, NULL, 0, NULL);
+        }
+        stop_tinyusb_device_stack();
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_st.usb_attached = false;
+        s_st.lan_up = false;
+        s_st.usb_host_mode = true;
+        update_status_str_locked();
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "Switched USB 2.0 HS OTG -> USB HOST mode");
+        return ESP_OK;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_st.usb_host_mode = false;
+    update_status_str_locked();
+    xSemaphoreGive(s_lock);
+
+    esp_err_t err = start_tinyusb_device_stack();
+    if (err == ESP_OK && s_usb_netif && s_st.lan_enabled) {
+        esp_netif_action_connected(s_usb_netif, NULL, 0, NULL);
+        esp_netif_dhcps_start(s_usb_netif);
+    }
+    ESP_LOGI(TAG, "Restored USB 2.0 HS OTG -> TinyUSB DEVICE mode (LAN+Drive)");
+    return err;
+}
 
 void maix_usb_get_status(maix_usb_status_t *out)
 {
