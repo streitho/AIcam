@@ -7,6 +7,7 @@
 #include "maix_hw.h"
 #include "maix_py.h"
 #include "maix_radar.h"
+#include "maix_sonic.h"
 #include "maix_ui.h"
 #include "maix_usb.h"
 #include "maix_vec3d.h"
@@ -167,10 +168,12 @@ static const char k_index_html[] =
 "<button onclick=\"setApp('line')\">Line/Edge</button>"
 "<button onclick=\"setApp('vec3d')\">3D Vec</button>"
 "<button onclick=\"setApp('audio')\">Mic</button>"
+"<button onclick=\"setApp('sonic')\">SonicCrypt</button>"
 "<button onclick=\"setApp('ble')\">BLE</button>"
 "<button onclick=\"setApp('network')\">Network</button>"
 "<button onclick=\"setApp('launcher')\">Launcher</button>"
 "<a href='/3d' target='_blank' style='color:#38bdf8;font-size:12px;margin-left:4px'>Open 3D</a>"
+"<a href='/sonic' target='_blank' style='color:#00f5d4;font-size:12px;margin-left:6px'>Sonic WAV</a>"
 "</div>"
 "<div class='row'>"
 "<button class='pri' onclick='snap()'>Snapshot</button>"
@@ -474,6 +477,7 @@ static esp_err_t h_app(httpd_req_t *req)
     else if (strcmp(b, "vec3d") == 0) maix_ui_set_app(MAIX_APP_VEC3D);
     else if (strcmp(b, "radar") == 0) maix_ui_set_app(MAIX_APP_RADAR);
     else if (strcmp(b, "audio") == 0) maix_ui_set_app(MAIX_APP_AUDIO);
+    else if (strcmp(b, "sonic") == 0) maix_ui_set_app(MAIX_APP_SONIC);
     else if (strcmp(b, "ble") == 0) maix_ui_set_app(MAIX_APP_BLE);
     else if (strcmp(b, "network") == 0) maix_ui_set_app(MAIX_APP_NETWORK);
     else maix_ui_set_app(MAIX_APP_LAUNCHER);
@@ -1116,6 +1120,130 @@ static esp_err_t h_radar_post(httpd_req_t *req)
     return send_radar_json(req);
 }
 
+static const char k_sonic_html[] =
+"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>SonicCrypt AIcam Bridge</title><style>"
+"body{margin:0;padding:14px;background:#070c18;color:#e2e8f0;font-family:system-ui,sans-serif;max-width:560px;margin-inline:auto}"
+"h2{margin:0 0 10px;color:#00f5d4}.card{background:#111c33;border:1px solid #24385b;border-radius:10px;padding:12px;margin-bottom:10px}"
+"input,button{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:7px 10px;font-size:13px}"
+"button{cursor:pointer}button.pri{background:#0f766e;border-color:#14b8a6}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}"
+"canvas{image-rendering:pixelated;border:1px solid #38bdf8;border-radius:4px;background:#060a12}"
+"</style></head><body><h2>SonicCrypt 6k Acoustic Modem</h2>"
+"<div class='card'><div>Play AIcam Encrypted Sine WAV over Phone/PC Speaker:</div>"
+"<div class='row'><audio id='au' controls style='width:100%'></audio></div>"
+"<div class='row'><input id='msg' placeholder='Secret message' value='AIcam P4-EYE!' style='flex:1'>"
+"<input id='key' placeholder='AES Key' value='SECRET42' style='width:120px'></div>"
+"<div class='row'>"
+"<button class='pri' onclick='act(\"enc_txt\")'>Encrypt Text WAV & Play</button>"
+"<button class='pri' onclick='act(\"enc_img\")'>Encrypt Cam/Art WAV & Play</button>"
+"<button onclick='act(\"step\")'>Cycle Cam/Art</button>"
+"<button onclick='act(\"loop\")'>Loopback Test</button></div></div>"
+"<div class='card'><div id='st' style='color:#38bdf8;font-size:13px'>Loading...</div>"
+"<div class='row' style='margin-top:10px'><div><div style='font-size:12px'>TX 24x24</div><canvas id='txc' width='96' height='96'></canvas></div>"
+"<div><div style='font-size:12px'>RX 24x24 SSTV</div><canvas id='rxc' width='96' height='96'></canvas></div></div>"
+"<div id='rxm' style='margin-top:8px;color:#4ade80;font-family:monospace'></div></div>"
+"<script>"
+"const PAL=['#060a12','#0e7490','#38bdf8','#facc15'];"
+"function draw24(id,hex){if(!hex||hex.length<576)return;const c=document.getElementById(id).getContext('2d');"
+"for(let y=0;y<24;y++)for(let x=0;x<24;x++){c.fillStyle=PAL[(hex.charCodeAt(y*24+x)-48)&3];c.fillRect(x*4,y*4,4,4);}}"
+"async function poll(){try{const j=await(await fetch('/api/sonic')).json();"
+"document.getElementById('st').textContent=`${j.status} | Peak:${j.peak_hz}Hz | OK:${j.rx_ok} BadKey:${j.rx_bad}`;"
+"document.getElementById('rxm').textContent='RX: '+j.rx_msg;draw24('txc',j.tx_img);draw24('rxc',j.rx_img);}catch(e){}}"
+"async function act(a){const body=JSON.stringify({action:a,msg:document.getElementById('msg').value,key:document.getElementById('key').value});"
+"await fetch('/api/sonic',{method:'POST',body});await poll();"
+"if(a==='enc_txt'||a==='enc_img'){const au=document.getElementById('au');au.src='/sonic/latest.wav?t='+Date.now();au.play().catch(()=>{});}}"
+"poll();setInterval(poll,800);document.getElementById('au').src='/sonic/latest.wav';"
+"</script></body></html>";
+
+static esp_err_t h_sonic_page(httpd_req_t *req)
+{
+    maix_ui_set_app(MAIX_APP_SONIC);
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, k_sonic_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_sonic_wav(httpd_req_t *req)
+{
+    uint8_t *wav = NULL;
+    size_t len = 0;
+    if (!maix_sonic_copy_wav_bytes(&wav, &len) || !wav || len == 0) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "WAV unavailable");
+    }
+    httpd_resp_set_type(req, "audio/wav");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send(req, (const char *)wav, (ssize_t)len);
+    heap_caps_free(wav);
+    return err;
+}
+
+static esp_err_t send_sonic_json(httpd_req_t *req)
+{
+    maix_sonic_state_t st;
+    maix_sonic_get_state(&st);
+    char tx_s[577], rx_s[577];
+    for (int i = 0; i < 576; i++) {
+        tx_s[i] = (char)('0' + (st.tx_pixels[i] & 3U));
+        rx_s[i] = (char)('0' + (st.rx_pixels[i] & 3U));
+    }
+    tx_s[576] = '\0';
+    rx_s[576] = '\0';
+
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddBoolToObject(r, "active", st.active);
+    cJSON_AddBoolToObject(r, "image_mode", st.image_mode);
+    cJSON_AddStringToObject(r, "key", st.key);
+    cJSON_AddStringToObject(r, "tx_msg", st.tx_msg);
+    cJSON_AddStringToObject(r, "rx_msg", st.rx_msg);
+    cJSON_AddStringToObject(r, "status", st.status);
+    cJSON_AddNumberToObject(r, "peak_hz", st.peak_freq_hz);
+    cJSON_AddNumberToObject(r, "rx_ok", st.rx_text_ok + st.rx_img_ok);
+    cJSON_AddNumberToObject(r, "rx_bad", st.rx_bad_key);
+    cJSON_AddStringToObject(r, "tx_img", tx_s);
+    cJSON_AddStringToObject(r, "rx_img", rx_s);
+    char *txt = cJSON_PrintUnformatted(r);
+    cJSON_Delete(r);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, txt ? txt : "{}");
+    free(txt);
+    return err;
+}
+
+static esp_err_t h_sonic_get(httpd_req_t *req)
+{
+    return send_sonic_json(req);
+}
+
+static esp_err_t h_sonic_post(httpd_req_t *req)
+{
+    maix_ui_set_app(MAIX_APP_SONIC);
+    char *body = read_req_body(req, 384);
+    if (body) {
+        cJSON *j = cJSON_Parse(body);
+        free(body);
+        if (j) {
+            const cJSON *jm = cJSON_GetObjectItem(j, "msg");
+            const cJSON *jk = cJSON_GetObjectItem(j, "key");
+            const cJSON *ja = cJSON_GetObjectItem(j, "action");
+            const char *act = cJSON_IsString(ja) ? ja->valuestring : "";
+            int fmode = -1;
+            if (strcmp(act, "enc_txt") == 0) fmode = 0;
+            else if (strcmp(act, "enc_img") == 0) fmode = 1;
+            maix_sonic_set_text_and_key(cJSON_IsString(jm) ? jm->valuestring : NULL,
+                                        cJSON_IsString(jk) ? jk->valuestring : NULL,
+                                        fmode);
+            if (strcmp(act, "enc_txt") == 0 || strcmp(act, "enc_img") == 0) {
+                maix_sonic_encrypt_to_wav(NULL, 0);
+            } else if (strcmp(act, "step") == 0) {
+                maix_sonic_step_source(+1, NULL, 0);
+            } else if (strcmp(act, "loop") == 0) {
+                maix_sonic_trigger_loopback(NULL, 0);
+            }
+            cJSON_Delete(j);
+        }
+    }
+    return send_sonic_json(req);
+}
+
 /* Dedicated Port 81 MJPEG Streamer */
 static esp_err_t h_mjpeg_stream(httpd_req_t *req)
 {
@@ -1151,7 +1279,7 @@ esp_err_t maix_web_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.ctrl_port = 32768;
-    cfg.max_uri_handlers = 40;
+    cfg.max_uri_handlers = 48;
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
 
@@ -1198,6 +1326,10 @@ esp_err_t maix_web_start(void)
         {"/api/network",           HTTP_POST, h_network_post,   NULL},
         {"/api/radar",             HTTP_GET,  h_radar_get,      NULL},
         {"/api/radar",             HTTP_POST, h_radar_post,     NULL},
+        {"/sonic",                 HTTP_GET,  h_sonic_page,     NULL},
+        {"/sonic/latest.wav",      HTTP_GET,  h_sonic_wav,      NULL},
+        {"/api/sonic",             HTTP_GET,  h_sonic_get,      NULL},
+        {"/api/sonic",             HTTP_POST, h_sonic_post,     NULL},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(s_srv_ide, &uris[i]);

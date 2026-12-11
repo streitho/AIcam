@@ -4,19 +4,25 @@ Generate the built-in 240x240 @ 24fps AIcam ESP32-P4-EYE boot movie (main/boot_m
 or convert any MP4/MOV/GIF/AVI into an ESP32-P4 hardware-JPEG-compatible MJPEG file
 for /sdcard/boot.mjpeg or /spiffs/boot.mjpeg.
 
-Built-in 3-Act Sequence (112 frames @ 24fps = 4.67s):
-  - Act I   (0..43)  : 60GHz MR60FDA2 polar radar locks onto the fighter's neural/Doppler
-                       signature (extracted from 360.mp4) as he bows, enters guard, and
-                       advances from 3.2m right up to point-blank range (0.2m).
-  - Act II  (44..69) : Fighter unleashes a close-range horizontal Muay Thai elbow strike
-                       straight into the radar core — fracturing & shattering the 60GHz
-                       radar HUD into flying vector shards, sparks, and glitch slices.
-  - Act III (70..111): Out of the shattered radar embers, the 3D AIcam Neural Core &
-                       cybernetic P4-EYE 8-blade iris open and lock focus with the
-                       "AIcam / ESP32-P4 NEURAL VISION" splash & boot bar.
+Built-in 4-Act Cinematic Sequence (144 frames @ 24fps = 6.00s):
+  - Act I   (0..37)   : Swirling 3D LiDAR/SfM point-cloud nebula & laser scanline
+                        coalesce in 3D space to construct the Fighter on the left while
+                        a giant dystopian corporate skyscraper ("BIG AI CORP") looms on the right.
+  - Act II  (38..61)  : The Fighter coils and launches into a full 360-degree airborne
+                        Tornado Kick (extracted from 360.mp4), swirling with vortex particles
+                        as his kicking foot ignites like an armed thermobaric plasma bomb.
+  - Act III (62..91)  : BOMB-FOOT DETONATION! The tornado kick slams into the "BIG AI CORP"
+                        megatower — blasting the sign & skyscraper apart into burning Voronoi
+                        structural chunks, shockwaves, fireballs, and flying debris.
+  - Act IV  (92..143) : As the corporate monolith burns away into embers, the camera zooms
+                        straight onto the Fighter's sculpted bare chest where the rebel emblem
+                        is emblazoned with an Anarchy-A:
+                            (A)Ireka.one
+                            we help you break free
 
 Usage:
   python3 tools/make_boot_movie.py                         # Generate built-in main/boot_movie.mjpeg
+  python3 tools/make_boot_movie.py --preview out.mp4       # Also export an H.264/MP4 preview
   python3 tools/make_boot_movie.py --input clip.mp4 --output boot.mjpeg --fps 24 --max-sec 5
 """
 
@@ -28,6 +34,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
 
 TOOLS_DIR = Path(__file__).resolve().parent
 SIGNATURE_NPZ = TOOLS_DIR / "fighter_signature.npz"
@@ -52,6 +64,11 @@ def ease_in_out(t: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
+def ease_out_quint(t: float) -> float:
+    t = clamp01(t)
+    return 1.0 - (1.0 - t) ** 5
+
+
 def encode_baseline_jpeg(bgr_240: np.ndarray, quality: int = 80) -> bytes:
     """Encode a 240x240 BGR image as baseline sequential JPEG (ESP32-P4 HW decoder safe)."""
     params = [
@@ -65,604 +82,1151 @@ def encode_baseline_jpeg(bgr_240: np.ndarray, quality: int = 80) -> bytes:
     return buf.tobytes()
 
 
+def _load_font(size: int, bold: bool = True):
+    if not HAS_PIL:
+        return None
+    candidates = (
+        [
+            "/system/fonts/DroidSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        ]
+        if bold
+        else [
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/DroidSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    )
+    for p in candidates:
+        if os.path.isfile(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
 class FighterSignatureBank:
-    """Pre-segmented fighter luma + alpha masks from 360.mp4 (frames #4..#64)."""
+    """Pre-segmented fighter luma + masks (#4..#119) & native-1080p hero chest cutout from 360.mp4."""
 
     def __init__(self, npz_path: Path = SIGNATURE_NPZ):
         if not npz_path.is_file():
             raise FileNotFoundError(f"Missing fighter signature bank: {npz_path}")
         data = np.load(str(npz_path))
-        self.indices = data["indices"]  # [4..64]
-        self.luma = data["luma"]        # (N, 280, 160) uint8
-        self.mask = data["mask"]        # (N, 280, 160) uint8
+        self.indices = data["indices"]       # [4..119]
+        self.bboxes = data["bboxes"]         # (N, 4) in 1080x1920 coords
+        self.luma = data["luma"]             # (N, 280, 160) uint8
+        self.mask = data["mask"]             # (N, 280, 160) uint8
+        self.hero_bgr = data["hero_bgr"] if "hero_bgr" in data else None
+        self.hero_mask = data["hero_mask"] if "hero_mask" in data else None
 
     def sample(self, src_frame_float: float):
-        """Interpolate fighter luma + mask at an exact source video frame index (4.0 .. 64.0)."""
+        """Interpolate fighter luma, alpha mask [0..1], and 1080p bbox at source frame index."""
         pos = float(np.clip(src_frame_float - float(self.indices[0]), 0.0, len(self.indices) - 1.001))
         i0 = int(math.floor(pos))
         i1 = min(len(self.indices) - 1, i0 + 1)
         frac = pos - i0
         if frac < 1e-3 or i0 == i1:
-            return self.luma[i0].astype(np.float32), self.mask[i0].astype(np.float32) / 255.0
+            return (
+                self.luma[i0].astype(np.float32),
+                self.mask[i0].astype(np.float32) / 255.0,
+                self.bboxes[i0].astype(np.float32),
+            )
         l = (1.0 - frac) * self.luma[i0].astype(np.float32) + frac * self.luma[i1].astype(np.float32)
         m = ((1.0 - frac) * self.mask[i0].astype(np.float32) + frac * self.mask[i1].astype(np.float32)) / 255.0
-        return l, m
+        bb = (1.0 - frac) * self.bboxes[i0].astype(np.float32) + frac * self.bboxes[i1].astype(np.float32)
+        return l, m, bb
 
 
-def _build_shatter_shards(seed: int = 42):
-    """Pre-generate deterministic radar/HUD glass shards radiating from elbow impact (132, 104)."""
-    rng = np.random.default_rng(seed)
-    ix, iy = 132.0, 104.0
-    shards = []
-    for k in range(42):
-        ang = (k / 42.0) * 2.0 * math.pi + rng.uniform(-0.08, 0.08)
-        r0 = rng.uniform(6.0, 78.0)
-        sx = ix + r0 * math.cos(ang)
-        sy = iy + r0 * math.sin(ang)
-        speed = rng.uniform(3.2, 10.5) * (1.25 - 0.45 * (r0 / 80.0))
-        vx = math.cos(ang) * speed + rng.uniform(0.8, 2.4)  # biased right by left-to-right elbow slash!
-        vy = math.sin(ang) * speed + rng.uniform(-1.0, 1.2)
-        size = rng.uniform(6.0, 18.0)
-        n_verts = int(rng.integers(3, 5))
-        verts = []
-        for v in range(n_verts):
-            va = (v / n_verts) * 2.0 * math.pi + rng.uniform(-0.3, 0.3)
-            vr = size * rng.uniform(0.55, 1.05)
-            verts.append((vr * math.cos(va), vr * math.sin(va)))
-        spin = rng.uniform(-0.38, 0.38)
-        is_hot = bool(k % 3 == 0)
-        shards.append({
-            "x": sx, "y": sy, "vx": vx, "vy": vy,
-            "verts": verts, "spin": spin, "hot": is_hot,
-        })
+class PointCloudFighterRig:
+    """3D LiDAR / SfM particle nebula that swirls and converges onto the fighter's anatomy."""
 
-    # Pre-generate radial spiderweb crack polylines from impact point (132, 104)
-    cracks = []
-    for c in range(14):
-        base_a = (c / 14.0) * 2.0 * math.pi + rng.uniform(-0.12, 0.12)
-        pts = [(int(ix), int(iy))]
-        cur_r = 0.0
-        cur_a = base_a
-        for step in range(6):
-            cur_r += rng.uniform(16.0, 28.0)
-            cur_a += rng.uniform(-0.18, 0.18)
-            pts.append((int(ix + cur_r * math.cos(cur_a)), int(iy + cur_r * math.sin(cur_a))))
-        cracks.append(pts)
+    def __init__(self, bank: FighterSignatureBank, n_points: int = 1550, seed: int = 77):
+        rng = np.random.default_rng(seed)
+        luma, mask, _ = bank.sample(21.0)
+        H, W = mask.shape  # 280 x 160
 
-    return shards, cracks
+        # Weight sampling toward anatomical edges & muscle highlights so point-cloud looks sculptural
+        m_u8 = (mask * 255.0).astype(np.uint8)
+        edge = cv2.morphologyEx(m_u8, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)).astype(np.float32) / 255.0
+        gx = cv2.Sobel(luma, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(luma, cv2.CV_32F, 0, 1, ksize=3)
+        grad = np.clip(np.hypot(gx, gy) / 220.0, 0.0, 1.0)
+        weights = (mask > 0.35).astype(np.float32) * (0.28 + 1.35 * edge + 0.95 * grad + 0.35 * (luma / 255.0))
+        flat_w = weights.ravel()
+        flat_w /= flat_w.sum()
+
+        chosen = rng.choice(H * W, size=n_points, replace=False, p=flat_w)
+        py, px = np.unravel_index(chosen, (H, W))
+
+        # Normalized body coords in [0..1] x [0..1]
+        self.u = (px + rng.uniform(-0.35, 0.35, size=n_points)).astype(np.float32) / float(W)
+        self.v = (py + rng.uniform(-0.35, 0.35, size=n_points)).astype(np.float32) / float(H)
+        self.intensity = np.clip(luma[py, px] / 255.0 * 0.75 + edge[py, px] * 0.55, 0.25, 1.0).astype(np.float32)
+        self.is_rim = (edge[py, px] > 0.25)
+
+        # Initial 3D swirling nebula coordinates (cylindrical helix around center of screen)
+        self.theta0 = rng.uniform(0.0, 2.0 * math.pi, size=n_points).astype(np.float32)
+        self.rad0 = rng.uniform(22.0, 138.0, size=n_points).astype(np.float32)
+        self.y0 = rng.uniform(-18.0, 245.0, size=n_points).astype(np.float32)
+        self.z0 = rng.uniform(-1.0, 1.0, size=n_points).astype(np.float32)
+        self.omega = rng.uniform(2.4, 5.2, size=n_points).astype(np.float32) * rng.choice([-1.0, 1.0], size=n_points)
+        self.delay = np.clip(self.v * 0.28 + rng.uniform(0.0, 0.14, size=n_points), 0.0, 0.38).astype(np.float32)
+
+    def render(
+        self,
+        canvas: np.ndarray,
+        p_global: float,
+        target_x0: float,
+        target_y0: float,
+        target_w: float,
+        target_h: float,
+        fade_alpha: float = 1.0,
+    ) -> np.ndarray:
+        """Render swirling 3D point-cloud particles converging into the fighter silhouette."""
+        if fade_alpha <= 0.01:
+            return canvas
+        H, W = canvas.shape[:2]
+        out = canvas.astype(np.float32)
+
+        # Per-particle convergence progress [0..1]
+        loc_t = np.clip((p_global - self.delay) / (1.0 - self.delay + 1e-5), 0.0, 1.0)
+        c = loc_t * loc_t * (3.0 - 2.0 * loc_t)  # vectorized smoothstep
+
+        # Swirling 3D vortex positions
+        ang = self.theta0 + (1.0 - c) * self.omega * 1.45
+        r_cur = self.rad0 * (1.0 - c)
+        neb_x = 112.0 + r_cur * np.cos(ang)
+        neb_y = self.y0 + 18.0 * (1.0 - c) * np.sin(ang * 0.7)
+        neb_z = self.z0 * (1.0 - c)
+
+        # Target body positions on screen
+        tx = target_x0 + self.u * target_w
+        ty = target_y0 + self.v * target_h
+
+        px = neb_x * (1.0 - c) + tx * c
+        py = neb_y * (1.0 - c) + ty * c
+        pz = neb_z
+
+        ix = np.round(px).astype(np.int32)
+        iy = np.round(py).astype(np.int32)
+        valid = (ix >= 1) & (ix < W - 1) & (iy >= 1) & (iy < H - 1)
+
+        ix_v = ix[valid]
+        iy_v = iy[valid]
+        int_v = self.intensity[valid]
+        c_v = c[valid]
+        z_v = pz[valid]
+        rim_v = self.is_rim[valid]
+
+        # Depth brightness & palette (electric cyan -> bright white-teal on rims, warm gold sparks in nebula)
+        depth_b = np.clip(0.85 + 0.35 * z_v, 0.45, 1.25) * fade_alpha
+        b_val = (155.0 + 100.0 * int_v) * depth_b
+        g_val = (130.0 + 125.0 * int_v) * depth_b
+        r_val = (25.0 + 175.0 * (1.0 - c_v) * 0.5 + 145.0 * rim_v.astype(np.float32) * c_v) * depth_b
+
+        # Splat crisp center pixel + soft 4-neighbor glow halo for prominent foreground/rim points
+        np.add.at(out[:, :, 0], (iy_v, ix_v), b_val)
+        np.add.at(out[:, :, 1], (iy_v, ix_v), g_val)
+        np.add.at(out[:, :, 2], (iy_v, ix_v), r_val)
+
+        halo = (z_v > 0.15) | rim_v
+        if np.any(halo):
+            hx, hy = ix_v[halo], iy_v[halo]
+            hb, hg, hr = b_val[halo] * 0.28, g_val[halo] * 0.28, r_val[halo] * 0.24
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                np.add.at(out[:, :, 0], (hy + dy, hx + dx), hb)
+                np.add.at(out[:, :, 1], (hy + dy, hx + dx), hg)
+                np.add.at(out[:, :, 2], (hy + dy, hx + dx), hr)
+
+        return np.clip(out, 0, 255).astype(np.uint8)
 
 
-SHARDS, CRACKS = _build_shatter_shards()
+class BigAiCorpBuilding:
+    """
+    Giant dystopian tech megatower ('BIG AI CORP') pre-rendered as a high-detail sprite
+    and pre-fractured into 38 textured rigid-body Voronoi chunks for bomb-kick destruction!
+    """
 
-# Icosahedron 3D vertices & edges for Act III AIcam Neural Core
-_PHI = (1.0 + math.sqrt(5.0)) / 2.0
-_ICO_V = np.array([
-    [-1,  _PHI, 0], [ 1,  _PHI, 0], [-1, -_PHI, 0], [ 1, -_PHI, 0],
-    [0, -1,  _PHI], [0,  1,  _PHI], [0, -1, -_PHI], [0,  1, -_PHI],
-    [ _PHI, 0, -1], [ _PHI, 0,  1], [-_PHI, 0, -1], [-_PHI, 0,  1],
-], dtype=np.float32)
-_ICO_V /= np.linalg.norm(_ICO_V[0])
-_ICO_EDGES = [
-    (i, j)
-    for i in range(len(_ICO_V))
-    for j in range(i + 1, len(_ICO_V))
-    if abs(np.linalg.norm(_ICO_V[i] - _ICO_V[j]) - 1.0515) < 0.15
-]
+    def __init__(self, seed: int = 1337):
+        # Sprite canvas occupies screen box x in [126..238] (W=112), y in [6..214] (H=208)
+        self.sx0 = 126
+        self.sy0 = 6
+        self.sw = 112
+        self.sh = 208
+        self.sprite_bgr, self.sprite_alpha = self._build_skyscraper_sprite()
+        self.chunks, self.debris = self._build_voronoi_fracture(seed=seed)
 
+    def _build_skyscraper_sprite(self):
+        W, H = self.sw, self.sh
+        # Render at 2x supersampling (224 x 416) for razor-sharp "BIG AI CORP" sign & windows
+        W2, H2 = W * 2, H * 2
+        img = np.zeros((H2, W2, 3), dtype=np.uint8)
+        alpha = np.zeros((H2, W2), dtype=np.uint8)
 
-def draw_radar_hud(
-    canvas: np.ndarray,
-    idx: int,
-    dist_m: float,
-    alert: float,
-    sweep_deg: float,
-    alpha: float = 1.0,
-    show_text: bool = True,
-):
-    """Render the 60GHz MR60FDA2 polar radar HUD."""
-    if alpha <= 0.01:
-        return canvas
-    cx, cy = 120, 116
-    over = canvas.copy()
+        # Architectural tiers of the monolithic Big AI Corp headquarters
+        # 1. Spire / surveillance antenna
+        cv2.rectangle(img, (108, 4), (114, 38), (95, 100, 125), -1)
+        cv2.rectangle(alpha, (108, 4), (114, 38), 255, -1)
+        cv2.circle(img, (111, 6), 5, (40, 40, 255), -1, cv2.LINE_AA)
+        cv2.circle(alpha, (111, 6), 6, 255, -1, cv2.LINE_AA)
 
-    # Color shifts from emerald-cyan (far) -> amber-red warning (close proximity < 0.8m)
-    c_main = (
-        int((195 * (1.0 - alert) + 35 * alert)),
-        int((245 * (1.0 - 0.38 * alert))),
-        int((35 * (1.0 - alert) + 255 * alert)),
-    )
-    c_dim = (max(18, c_main[0] // 2), max(22, c_main[1] // 2), max(12, c_main[2] // 2))
+        # 2. Upper command crown
+        crown_pts = np.array([[42, 36], [182, 36], [196, 68], [26, 68]], dtype=np.int32)
+        cv2.fillConvexPoly(img, crown_pts, (36, 32, 42), cv2.LINE_AA)
+        cv2.fillConvexPoly(alpha, crown_pts, 255, cv2.LINE_AA)
+        cv2.polylines(img, [crown_pts], True, (85, 85, 115), 2, cv2.LINE_AA)
 
-    # Radar concentric range rings + glowing center bullseye
-    for r in (26, 54, 82, 108):
-        cv2.circle(over, (cx, cy), r, c_dim, 1, cv2.LINE_AA)
-    cv2.circle(over, (cx, cy), 8, c_main, 1, cv2.LINE_AA)
-    cv2.circle(over, (cx, cy), 2, c_main, -1, cv2.LINE_AA)
-    cv2.line(over, (cx - 108, cy), (cx + 108, cy), (c_dim[0] // 2, c_dim[1] // 2, c_dim[2] // 2), 1, cv2.LINE_AA)
-    cv2.line(over, (cx, cy - 96), (cx, cy + 96), (c_dim[0] // 2, c_dim[1] // 2, c_dim[2] // 2), 1, cv2.LINE_AA)
+        # All-seeing corporate surveillance red eye inside crown
+        cv2.ellipse(img, (111, 52), (24, 9), 0, 0, 360, (25, 25, 95), -1, cv2.LINE_AA)
+        cv2.ellipse(img, (111, 52), (24, 9), 0, 0, 360, (60, 75, 235), 2, cv2.LINE_AA)
+        cv2.circle(img, (111, 52), 6, (50, 70, 255), -1, cv2.LINE_AA)
+        cv2.circle(img, (111, 52), 2, (220, 240, 255), -1, cv2.LINE_AA)
 
-    # Degree tick marks around outer perimeter
-    for deg in range(0, 360, 15):
-        rad = math.radians(deg)
-        r_in = 102 if deg % 45 == 0 else 105
-        p0 = (int(cx + r_in * math.cos(rad)), int(cy + r_in * math.sin(rad)))
-        p1 = (int(cx + 109 * math.cos(rad)), int(cy + 109 * math.sin(rad)))
-        cv2.line(over, p0, p1, c_dim, 1, cv2.LINE_AA)
+        # 3. Main brutalist obsidian skyscraper shaft
+        cv2.rectangle(img, (20, 68), (204, 412), (26, 24, 32), -1)
+        cv2.rectangle(alpha, (20, 68), (204, 412), 255, -1)
+        # Left 3D side bevel (catches cold moonlight / cyber glow) & right dark shadow side
+        cv2.rectangle(img, (20, 68), (36, 412), (48, 46, 62), -1)
+        cv2.rectangle(img, (186, 68), (204, 412), (16, 14, 20), -1)
 
-    # Rotating 60GHz sweep fan (trailing phosphor wedge)
-    fan_overlay = over.copy()
-    for step in range(14):
-        a0 = sweep_deg - step * 3.2
-        col_f = (
-            int(c_main[0] * (1.0 - step / 14.0) * 0.50),
-            int(c_main[1] * (1.0 - step / 14.0) * 0.50),
-            int(c_main[2] * (1.0 - step / 14.0) * 0.50),
+        # Heavy steel exo-buttress columns
+        for bx in (20, 36, 110, 186, 202):
+            cv2.line(img, (bx, 68), (bx, 412), (72, 70, 92), 2)
+
+        # Lit server-rack & corporate office window grid below the billboard (y2 = 166..404)
+        rng = np.random.default_rng(99)
+        for wy in range(170, 404, 14):
+            # Horizontal floor spandrel line
+            cv2.line(img, (24, wy - 3), (200, wy - 3), (40, 38, 50), 1)
+            for wx in range(42, 180, 16):
+                if wx in (106, 110):
+                    continue
+                lit = rng.random()
+                if lit > 0.25:
+                    if lit > 0.88:
+                        wcol = (60, 75, 215)   # ominous red server alert floor
+                    else:
+                        v = int(115 + 95 * rng.random())
+                        wcol = (v, int(v * 0.82), int(v * 0.62))  # cold corporate steel-blue
+                    cv2.rectangle(img, (wx, wy), (wx + 10, wy + 7), wcol, -1)
+                else:
+                    cv2.rectangle(img, (wx, wy), (wx + 10, wy + 7), (34, 32, 42), -1)
+
+        # 4. HUGE ILLUMINATED CORPORATE BILLBOARD: "BIG AI" / "CORP" (y2 = 74..160, x2 = 10..214)
+        cv2.rectangle(img, (8, 74), (216, 160), (16, 14, 24), -1)
+        cv2.rectangle(alpha, (8, 74), (216, 160), 255, -1)
+        # Glowing neon crimson outer border + inner frame
+        cv2.rectangle(img, (8, 74), (216, 160), (45, 55, 245), 4)
+        cv2.rectangle(img, (12, 78), (212, 156), (120, 150, 255), 1)
+
+        if HAS_PIL:
+            pil_img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+            draw = ImageDraw.Draw(pil_img)
+            font_big = _load_font(38, bold=True)
+            font_sub = _load_font(36, bold=True)
+
+            for text, y_pos, fnt in (("BIG AI", 77, font_big), ("CORP", 114, font_sub)):
+                bb = draw.textbbox((0, 0), text, font=fnt)
+                tw = bb[2] - bb[0]
+                tx = (W2 - tw) // 2 - bb[0]
+                # Red corporate neon halo + crisp bright white-amber core
+                for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+                    draw.text((tx + ox, y_pos + oy), text, font=fnt, fill=(235, 45, 35))
+                draw.text((tx, y_pos), text, font=fnt, fill=(255, 245, 230))
+            img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+        else:
+            cv2.putText(img, "BIG AI", (22, 112), cv2.FONT_HERSHEY_DUPLEX, 1.35, (40, 50, 245), 5, cv2.LINE_AA)
+            cv2.putText(img, "BIG AI", (22, 112), cv2.FONT_HERSHEY_DUPLEX, 1.35, (235, 245, 255), 2, cv2.LINE_AA)
+            cv2.putText(img, "CORP", (40, 150), cv2.FONT_HERSHEY_DUPLEX, 1.30, (40, 50, 245), 5, cv2.LINE_AA)
+            cv2.putText(img, "CORP", (40, 150), cv2.FONT_HERSHEY_DUPLEX, 1.30, (235, 245, 255), 2, cv2.LINE_AA)
+
+        bgr_1x = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+        alpha_1x = cv2.resize(alpha, (W, H), interpolation=cv2.INTER_AREA)
+        return bgr_1x, alpha_1x
+
+    def _build_voronoi_fracture(self, seed: int = 1337):
+        """Partition the skyscraper sprite into 38 Voronoi rigid-body chunks around bomb impact (28, 76)."""
+        rng = np.random.default_rng(seed)
+        W, H = self.sw, self.sh
+        # Local impact coordinates inside sprite: screen (154, 82) -> local (28, 76)
+        ix_loc, iy_loc = 28.0, 76.0
+
+        # Dense Voronoi seeds near the bomb impact & "BIG AI CORP" sign, larger blocks lower down
+        seeds = []
+        for _ in range(22):
+            ang = rng.uniform(-math.pi * 0.5, math.pi * 0.55)
+            r = rng.uniform(6.0, 58.0)
+            sx = np.clip(ix_loc + r * math.cos(ang) + rng.uniform(-6, 18), 6, W - 6)
+            sy = np.clip(iy_loc + r * math.sin(ang), 8, H - 12)
+            seeds.append((sx, sy))
+        for _ in range(18):
+            seeds.append((rng.uniform(8, W - 8), rng.uniform(10, H - 8)))
+        seeds = np.array(seeds, dtype=np.float32)
+
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        # Add subtle jagged noise to distance metric so fracture lines look like cracked concrete/steel!
+        noise = (
+            2.6 * np.sin(xx * 0.42 + yy * 0.31)
+            + 1.8 * np.cos(xx * 0.77 - yy * 0.53)
         )
-        cv2.ellipse(fan_overlay, (cx, cy), (107, 107), 0, a0 - 3.5, a0, col_f, -1, cv2.LINE_AA)
-    over = cv2.addWeighted(fan_overlay, 0.40, over, 0.60, 0)
+        dists = (xx[:, :, None] - seeds[None, None, :, 0]) ** 2 + (yy[:, :, None] - seeds[None, None, :, 1]) ** 2
+        dists += (noise[:, :, None] * 12.0)
+        cell_ids = np.argmin(dists, axis=2)
 
-    # Leading radar beam line
-    lead_rad = math.radians(sweep_deg)
-    lx = int(cx + 108 * math.cos(lead_rad))
-    ly = int(cy + 108 * math.sin(lead_rad))
-    cv2.line(over, (cx, cy), (lx, ly), c_main, 2, cv2.LINE_AA)
+        chunks = []
+        for cid in range(len(seeds)):
+            cell_mask = ((cell_ids == cid) & (self.sprite_alpha > 40)).astype(np.uint8) * 255
+            ys, xs = np.where(cell_mask > 0)
+            if len(xs) < 14:
+                continue
+            x0, y0 = int(xs.min()), int(ys.min())
+            x1, y1 = int(xs.max()) + 1, int(ys.max()) + 1
+            sub_bgr = self.sprite_bgr[y0:y1, x0:x1].copy()
+            sub_m = cell_mask[y0:y1, x0:x1].copy()
 
-    if show_text:
-        hdr = "60GHz PROXIMITY !!" if alert > 0.6 else "60GHz MR60 RADAR"
-        cv2.putText(over, hdr, (14, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.42, c_main, 1, cv2.LINE_AA)
-        cv2.putText(over, f"RNG {dist_m:0.2f}m", (12, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.40, c_main, 1, cv2.LINE_AA)
-        cv2.putText(over, "SIG: FIGHTER", (134, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.39, c_main, 1, cv2.LINE_AA)
+            # Scorch & highlight fracture rim in glowing molten orange/amber!
+            rim = cv2.morphologyEx(sub_m, cv2.MORPH_GRADIENT, np.ones((2, 2), np.uint8)) > 0
+            sub_bgr[rim] = np.clip(sub_bgr[rim].astype(np.int32) + np.array([20, 145, 245]), 0, 255).astype(np.uint8)
 
-    return cv2.addWeighted(over, alpha, canvas, 1.0 - alpha, 0)
+            cx_loc = 0.5 * (x0 + x1)
+            cy_loc = 0.5 * (y0 + y1)
+            dx = cx_loc - ix_loc
+            dy = cy_loc - iy_loc
+            dist = math.hypot(dx, dy) + 1.0
+
+            # Bomb-kick blast physics: massive rightward & radial impulse away from kicking foot!
+            blast = 11.5 / (1.0 + dist / 48.0)
+            vx = max(2.2, (dx / dist) * blast + rng.uniform(3.2, 7.8))
+            vy = (dy / dist) * blast * 0.85 - rng.uniform(1.2, 4.4)
+            spin_deg = float(rng.uniform(-16.0, 16.0))
+            # Lower tower floors collapse a couple frames after the direct upper-tower detonation
+            delay_f = max(0.0, (cy_loc - 125.0) / 30.0) if dist > 68.0 else 0.0
+
+            chunks.append({
+                "bgr": sub_bgr,
+                "mask": sub_m,
+                "cx0": self.sx0 + cx_loc,
+                "cy0": self.sy0 + cy_loc,
+                "w": x1 - x0,
+                "h": y1 - y0,
+                "vx": vx,
+                "vy": vy,
+                "spin": spin_deg,
+                "delay": delay_f,
+                "dist": dist,
+            })
+
+        # 115 high-velocity incandescent bomb sparks, steel splinters & shattered point-cloud embers
+        debris = []
+        for k in range(115):
+            ang = rng.uniform(-math.pi * 0.68, math.pi * 0.68)
+            spd = rng.uniform(4.0, 16.5)
+            vx = abs(math.cos(ang)) * spd + rng.uniform(1.5, 5.0)
+            vy = math.sin(ang) * spd - rng.uniform(0.5, 3.0)
+            debris.append({
+                "x0": float(self.sx0 + ix_loc + rng.uniform(-6, 22)),
+                "y0": float(self.sy0 + iy_loc + rng.uniform(-22, 26)),
+                "vx": vx,
+                "vy": vy,
+                "size": int(rng.choice([1, 2, 2, 3])),
+                "kind": int(k % 3),  # 0=white-gold spark, 1=molten orange ember, 2=cyan point-cloud bit
+            })
+        return chunks, debris
+
+    def draw_intact(self, canvas: np.ndarray, idx: int, flicker_alert: float = 0.0) -> np.ndarray:
+        """Composite intact 'BIG AI CORP' skyscraper onto 240x240 frame."""
+        H, W = canvas.shape[:2]
+        x0, y0 = self.sx0, self.sy0
+        x1, y1 = min(W, x0 + self.sw), min(H, y0 + self.sh)
+        sw_c, sh_c = x1 - x0, y1 - y0
+
+        spr = self.sprite_bgr[:sh_c, :sw_c].astype(np.float32)
+        alp = (self.sprite_alpha[:sh_c, :sw_c].astype(np.float32) / 255.0)[:, :, None]
+
+        # Subtle pulsing red corporate beacon & billboard glow
+        pulse = 0.5 + 0.5 * math.sin(idx * 0.45)
+        out = canvas.copy().astype(np.float32)
+
+        # Red ominous corporate aura behind the billboard & tower spire
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        bill_glow = np.exp(-(((xx - 182.0) / 52.0) ** 2 + ((yy - 62.0) / 30.0) ** 2)) * (0.28 + 0.14 * pulse)
+        out[:, :, 2] += 110.0 * bill_glow
+        out[:, :, 1] += 22.0 * bill_glow
+        out[:, :, 0] += 28.0 * bill_glow
+
+        roi = out[y0:y1, x0:x1]
+        out[y0:y1, x0:x1] = roi * (1.0 - alp) + spr * alp
+        res = np.clip(out, 0, 255).astype(np.uint8)
+
+        # Pulsing spire beacon light
+        if pulse > 0.35:
+            cv2.circle(res, (x0 + 55, y0 + 3), 3, (80, 90, 255), -1, cv2.LINE_AA)
+        return res
+
+    def draw_exploding(self, canvas: np.ndarray, dt: float) -> np.ndarray:
+        """Render rigid-body Voronoi chunks of 'BIG AI CORP', bomb fireball plumes & shockwaves."""
+        H, W = canvas.shape[:2]
+        frame = canvas.copy()
+        ix, iy = 154, 82  # Bomb-foot detonation epicenter!
+
+        # 1. Frame 0..2: Pre-shatter blinding molten fracture lines across building
+        if dt < 1.5:
+            frame = self.draw_intact(frame, int(dt))
+
+        # 2. Tumbling textured Voronoi building chunks (with 'BIG AI CORP' letters breaking & flying off!)
+        for ch in self.chunks:
+            t_eff = max(0.0, dt - ch["delay"])
+            cx = ch["cx0"] + ch["vx"] * t_eff
+            cy = ch["cy0"] + ch["vy"] * t_eff + 0.34 * (t_eff ** 2)
+            ang = ch["spin"] * t_eff
+
+            pad = max(ch["w"], ch["h"]) + 6
+            if cx + pad < 0 or cx - pad >= W or cy - pad >= H or cy + pad < 0:
+                continue
+
+            bw, bh = ch["w"], ch["h"]
+            diag = int(math.ceil(math.hypot(bw, bh))) + 4
+            tmp_bgr = np.zeros((diag, diag, 3), dtype=np.uint8)
+            tmp_m = np.zeros((diag, diag), dtype=np.uint8)
+            ox, oy = (diag - bw) // 2, (diag - bh) // 2
+            tmp_bgr[oy:oy + bh, ox:ox + bw] = ch["bgr"]
+            tmp_m[oy:oy + bh, ox:ox + bw] = ch["mask"]
+
+            M = cv2.getRotationMatrix2D((diag * 0.5, diag * 0.5), ang, 1.0)
+            rot_bgr = cv2.warpAffine(tmp_bgr, M, (diag, diag), flags=cv2.INTER_LINEAR)
+            rot_m = cv2.warpAffine(tmp_m, M, (diag, diag), flags=cv2.INTER_LINEAR)
+
+            dx0 = int(round(cx - diag * 0.5))
+            dy0 = int(round(cy - diag * 0.5))
+            cx0, cy0 = max(0, dx0), max(0, dy0)
+            cx1, cy1 = min(W, dx0 + diag), min(H, dy0 + diag)
+            if cx1 <= cx0 or cy1 <= cy0:
+                continue
+
+            sx0, sy0 = cx0 - dx0, cy0 - dy0
+            sx1, sy1 = sx0 + (cx1 - cx0), sy0 + (cy1 - cy0)
+            a_patch = (rot_m[sy0:sy1, sx0:sx1].astype(np.float32) / 255.0)[:, :, None]
+            b_patch = rot_bgr[sy0:sy1, sx0:sx1].astype(np.float32)
+            # Fade chunks slightly only deep into collapse
+            fade_c = clamp01(1.35 - dt / 27.0)
+            a_patch *= fade_c
+            dst_roi = frame[cy0:cy1, cx0:cx1].astype(np.float32)
+            frame[cy0:cy1, cx0:cx1] = np.clip(dst_roi * (1.0 - a_patch) + b_patch * a_patch, 0, 255).astype(np.uint8)
+
+        # 3. Rolling volumetric bomb fireball & chain-reaction floor explosions!
+        if dt < 25:
+            fb_alpha = clamp01(1.15 - dt / 23.0)
+            fb_layer = frame.copy()
+            # Primary bomb-foot detonation lobes at (154, 82)
+            lobes = [
+                (0.0, 0.0, 1.0),
+                (1.9, -1.1, 0.78),
+                (3.0, 0.7, 0.85),
+                (1.1, 1.6, 0.70),
+            ]
+            for vx_l, vy_l, sc in lobes:
+                lx = int(ix + vx_l * dt * 1.35)
+                ly = int(iy + vy_l * dt * 1.05 - dt * 0.35)
+                rad = int((13 + dt * 2.7) * sc)
+                if dt > 4:
+                    cv2.circle(fb_layer, (lx + 4, ly + 2), int(rad * 1.10), (24, 34, 95), -1, cv2.LINE_AA)
+                cv2.circle(fb_layer, (lx, ly), rad, (25, 95, 245), -1, cv2.LINE_AA)
+            if dt < 16:
+                for vx_l, vy_l, sc in lobes[:3]:
+                    lx = int(ix + vx_l * dt * 1.1)
+                    ly = int(iy + vy_l * dt * 0.85 - dt * 0.3)
+                    rad = max(2, int((10 + dt * 1.9) * sc * (1.0 - dt / 19.0)))
+                    cv2.circle(fb_layer, (lx, ly), rad, (55, 200, 255), -1, cv2.LINE_AA)
+            if dt < 9:
+                core_r = max(3, int((22 - dt * 1.9)))
+                cv2.circle(fb_layer, (int(ix + dt * 1.1), iy), core_r, (225, 252, 255), -1, cv2.LINE_AA)
+
+            # Secondary chain-reaction bomb blasts blowing out mid & lower floors of BIG AI CORP!
+            for sub_t0, sx_b, sy_b, b_sc in ((3.5, 188, 126, 0.82), (7.0, 176, 168, 0.90)):
+                sdt = dt - sub_t0
+                if 0.0 <= sdt < 14.0:
+                    r_sub = int((10 + sdt * 2.5) * b_sc)
+                    cv2.circle(fb_layer, (int(sx_b + sdt * 1.5), sy_b), r_sub, (25, 90, 245), -1, cv2.LINE_AA)
+                    if sdt < 9.0:
+                        cv2.circle(fb_layer, (int(sx_b + sdt * 1.2), sy_b), max(2, int(r_sub * 0.62)), (75, 215, 255), -1, cv2.LINE_AA)
+                    if sdt < 4.0:
+                        cv2.circle(fb_layer, (sx_b, sy_b), max(3, int(13 - sdt * 2.2)), (235, 252, 255), -1, cv2.LINE_AA)
+
+            fb_blur = cv2.GaussianBlur(fb_layer, (7, 7), 0)
+            frame = cv2.addWeighted(fb_blur, 0.78 * fb_alpha, frame, 1.0 - 0.78 * fb_alpha, 0)
+
+        # 4. Supersonic Mach shockwave rings radiating from the fighter's bomb foot!
+        if dt < 13:
+            sw_a = clamp01(1.0 - dt / 12.5)
+            sw_layer = frame.copy()
+            r_mach = int(12 + dt * 17.5)
+            cv2.circle(sw_layer, (ix, iy), r_mach, (155, 240, 255), max(1, int(3 * sw_a)), cv2.LINE_AA)
+            cv2.circle(sw_layer, (ix, iy), max(3, int(r_mach * 0.72)), (80, 175, 255), 1, cv2.LINE_AA)
+            frame = cv2.addWeighted(sw_layer, sw_a * 0.80, frame, 1.0 - sw_a * 0.80, 0)
+
+        # 5. Sleek high-velocity ballistic sparks & flaming embers (letting fractured sign chunks read clearly!)
+        for db in self.debris[::2]:
+            px = db["x0"] + db["vx"] * dt
+            py = db["y0"] + db["vy"] * dt + 0.24 * (dt ** 2)
+            if 0 <= px < W and 0 <= py < H:
+                if db["kind"] == 0:
+                    col = (200, 250, 255)
+                elif db["kind"] == 1:
+                    col = (40, 155, 255)
+                else:
+                    col = (240, 230, 70)
+                px_prev = int(round(px - db["vx"] * 0.55))
+                py_prev = int(round(py - (db["vy"] + 0.48 * dt) * 0.55))
+                cv2.line(frame, (px_prev, py_prev), (int(round(px)), int(round(py))), col, 1, cv2.LINE_AA)
+
+        # 6. Detonation frame 0..1 blinding flash
+        if dt < 0.5:
+            flash = np.full_like(frame, 255)
+            cv2.circle(flash, (ix, iy), 85, (210, 248, 255), -1)
+            frame = cv2.addWeighted(flash, 0.68, frame, 0.32, 0)
+        elif dt < 1.5:
+            flash = np.full_like(frame, 245)
+            frame = cv2.addWeighted(flash, 0.28, frame, 0.72, 0)
+
+        return frame
 
 
-def composite_fighter_signature(
+def draw_cyber_backdrop(idx: int, horizon_y: int = 196, aftermath: float = 0.0) -> np.ndarray:
+    """Render deep cyber-void sky + 3D perspective vector horizon grid + embers."""
+    H = W = 240
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+
+    img = np.zeros((H, W, 3), dtype=np.float32)
+    # Atmospheric sky gradient (shifts from cold dystopian indigo -> warm rebel ember glow after blast)
+    sky_t = np.clip(yy / float(horizon_y), 0.0, 1.0)
+    img[:, :, 0] = (14.0 + 28.0 * sky_t) * (1.0 - 0.35 * aftermath) + 12.0 * aftermath
+    img[:, :, 1] = (8.0 + 18.0 * sky_t) + 10.0 * aftermath * sky_t
+    img[:, :, 2] = (7.0 + 14.0 * sky_t) + (36.0 * aftermath * (sky_t ** 1.5))
+
+    # Distant background silhouette skyline blocks (subtle depth)
+    frame = np.clip(img, 0, 255).astype(np.uint8)
+    if horizon_y < 230:
+        # 3D perspective floor grid below horizon_y
+        grid = frame.copy()
+        c_grid = (
+            int(75 * (1.0 - 0.4 * aftermath) + 30 * aftermath),
+            int(62 * (1.0 - 0.2 * aftermath) + 45 * aftermath),
+            int(25 + 75 * aftermath),
+        )
+        cv2.line(grid, (0, horizon_y), (W, horizon_y), (110, 95, 45 + int(90 * aftermath)), 1, cv2.LINE_AA)
+        for gy in (horizon_y + 7, horizon_y + 16, horizon_y + 27, horizon_y + 40):
+            if gy < H:
+                cv2.line(grid, (0, gy), (W, gy), c_grid, 1, cv2.LINE_AA)
+        vp_x = 104
+        for vx_off in range(-220, 260, 36):
+            cv2.line(grid, (vp_x + vx_off // 5, horizon_y), (vp_x + vx_off, H), c_grid, 1, cv2.LINE_AA)
+        frame = cv2.addWeighted(grid, 0.55, frame, 0.45, 0)
+
+    return frame
+
+
+def composite_fighter(
     canvas: np.ndarray,
     luma_src: np.ndarray,
     mask_src: np.ndarray,
-    scale: float,
-    anchor_y_ratio: float,
-    alert: float,
-    scan_phase: float,
+    x0: int,
+    y0: int,
+    tw: int,
+    th: int,
+    holo_mix: float,
+    fire_rim: float,
+    scan_y: int = -1,
     opacity: float = 1.0,
-    x_shift: int = 0,
-):
+) -> np.ndarray:
     """
-    Render the fighter as a glowing 60GHz millimeter-wave + neural hologram signature
-    at dynamic approach scale (`scale` grows from 0.36 far away -> 1.52 point-blank elbow strike!).
+    Composite the segmented fighter at (x0, y0, tw, th).
+    - `holo_mix` (1.0 -> 0.15): blends from glowing cyan point-cloud hologram into natural muscular skin + cyber rim.
+    - `fire_rim` (0.0 -> 1.0): adds blazing orange/amber explosion & bomb-kick rim lighting on the right side!
+    - `scan_y`: if >= 0, only reveals solid body above `scan_y` (during Act I LiDAR materialization scan!).
     """
-    if opacity <= 0.01:
-        return canvas, (120, 110, 40, 80)
+    if opacity <= 0.01 or tw < 8 or th < 8:
+        return canvas
 
-    H, W = 240, 240
-    # Base full-body size at scale=1.0 is (152, 266)
-    tw = max(24, int(round(152 * scale)))
-    th = max(40, int(round(266 * scale)))
-
+    H, W = canvas.shape[:2]
     luma_r = cv2.resize(luma_src, (tw, th), interpolation=cv2.INTER_LINEAR)
     mask_r = cv2.resize(mask_src, (tw, th), interpolation=cv2.INTER_LINEAR)
 
-    # Place horizontally centered (+ optional strike lunge x_shift), and vertically so
-    # as scale increases past 0.85, camera frames upper body, shoulders, head & elbow!
-    x0 = (W - tw) // 2 + x_shift
-    # anchor_y_ratio controls which vertical fraction of the fighter aligns with screen y=118
-    y0 = int(round(118 - th * anchor_y_ratio))
-
-    # Compute overlapping ROI on 240x240 canvas
     cx0, cy0 = max(0, x0), max(0, y0)
     cx1, cy1 = min(W, x0 + tw), min(H, y0 + th)
     if cx1 <= cx0 or cy1 <= cy0:
-        return canvas, (120, 110, 40, 80)
+        return canvas
 
     sx0, sy0 = cx0 - x0, cy0 - y0
     sx1, sy1 = sx0 + (cx1 - cx0), sy0 + (cy1 - cy0)
 
-    l_roi = luma_r[sy0:sy1, sx0:sx1] / 255.0
-    m_roi = np.clip((mask_r[sy0:sy1, sx0:sx1] - 0.18) / 0.65, 0.0, 1.0)
+    l_roi = np.clip(luma_r[sy0:sy1, sx0:sx1] / 255.0, 0.0, 1.0)
+    m_roi = np.clip((mask_r[sy0:sy1, sx0:sx1] - 0.16) / 0.68, 0.0, 1.0)
 
-    # Extract crisp holographic outer rim + subtle anatomical relief that preserves clear face & elbow detail
+    if scan_y >= 0:
+        yy_screen = np.arange(cy0, cy1, dtype=np.float32)[:, None]
+        reveal = np.clip((scan_y - yy_screen + 8.0) / 12.0, 0.0, 1.0)
+        m_roi = m_roi * reveal
+
     m_u8 = (m_roi * 255.0).astype(np.uint8)
     l_u8 = (l_roi * 255.0).astype(np.uint8)
-    outer_edge = cv2.morphologyEx(m_u8, cv2.MORPH_GRADIENT, np.ones((2, 2), np.uint8))
-    outer_glow = cv2.GaussianBlur(outer_edge.astype(np.float32) / 255.0, (3, 3), 0) * 1.15
+    outer_edge = cv2.morphologyEx(m_u8, cv2.MORPH_GRADIENT, np.ones((2, 2), np.uint8)).astype(np.float32) / 255.0
+    outer_glow = cv2.GaussianBlur(outer_edge, (3, 3), 0) * 1.2
 
-    sobel_x = cv2.Sobel(l_u8, cv2.CV_32F, 1, 0, ksize=3)
-    sobel_y = cv2.Sobel(l_u8, cv2.CV_32F, 0, 1, ksize=3)
-    muscle_edge = np.clip(np.sqrt(sobel_x ** 2 + sobel_y ** 2) / 280.0, 0.0, 1.0) * m_roi
+    gx = cv2.Sobel(l_u8, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(l_u8, cv2.CV_32F, 0, 1, ksize=3)
+    muscle = np.clip(np.hypot(gx, gy) / 270.0, 0.0, 1.0) * m_roi
+    # Right-facing edge catches fiery explosion rim light!
+    right_rim = np.clip(-gx / 180.0, 0.0, 1.0) * m_roi + outer_glow * (np.linspace(0.15, 1.0, cx1 - cx0)[None, :])
 
-    # Fine 60GHz millimeter-wave scan modulation across body
-    yy = np.arange(cy0, cy1, dtype=np.float32)[:, None]
-    scan_wave = 0.90 + 0.10 * np.sin(yy * 1.45 - scan_phase * 10.0)
-    radar_band = np.exp(-((yy - (18.0 + ((scan_phase * 190.0) % 200.0))) ** 2) / 65.0) * 0.65
+    l_c = np.clip((l_roi - 0.05) / 0.90, 0.0, 1.0) ** 1.05
 
-    # Palette transitions from neon cyan-emerald hologram -> fiery amber-cyan kinetic strike
-    l_curved = np.clip((l_roi - 0.08) / 0.88, 0.0, 1.0) ** 1.12
-    holo = np.zeros((cy1 - cy0, cx1 - cx0, 3), dtype=np.float32)
-    core_b = (22.0 + 225.0 * l_curved) * (1.0 - 0.48 * alert)
-    core_g = (18.0 + 230.0 * (l_curved ** 0.95))
-    core_r = (8.0 + 95.0 * (l_curved ** 1.4)) * (1.0 - alert) + (38.0 + 215.0 * l_curved) * alert
+    # Natural dramatic warm-chiaroscuro fighter skin/shorts shading
+    nat_b = 18.0 + 155.0 * (l_c ** 1.18)
+    nat_g = 22.0 + 188.0 * (l_c ** 1.06)
+    nat_r = 28.0 + 228.0 * (l_c ** 0.94)
 
-    holo[:, :, 0] = (core_b * scan_wave + 105.0 * muscle_edge * (1.0 - 0.45 * alert) + 140.0 * radar_band) * m_roi + 245.0 * outer_glow * (1.0 - 0.55 * alert)
-    holo[:, :, 1] = (core_g * scan_wave + 125.0 * muscle_edge + 180.0 * radar_band) * m_roi + 250.0 * outer_glow
-    holo[:, :, 2] = (core_r * scan_wave + (45.0 + 125.0 * alert) * muscle_edge + 120.0 * alert * radar_band) * m_roi + (75.0 + 180.0 * alert) * outer_glow
+    # Cyber point-cloud cyan hologram shading
+    hol_b = 35.0 + 220.0 * l_c + 115.0 * muscle + 235.0 * outer_glow
+    hol_g = 28.0 + 225.0 * l_c + 130.0 * muscle + 245.0 * outer_glow
+    hol_r = 10.0 + 80.0 * (l_c ** 1.3) + 45.0 * muscle + 85.0 * outer_glow
+
+    body = np.zeros((cy1 - cy0, cx1 - cx0, 3), dtype=np.float32)
+    body[:, :, 0] = (1.0 - holo_mix) * nat_b + holo_mix * hol_b + 135.0 * outer_glow * (1.0 - fire_rim * 0.6)
+    body[:, :, 1] = (1.0 - holo_mix) * nat_g + holo_mix * hol_g + 155.0 * outer_glow + 145.0 * fire_rim * right_rim
+    body[:, :, 2] = (1.0 - holo_mix) * nat_r + holo_mix * hol_r + 55.0 * outer_glow + 245.0 * fire_rim * right_rim
 
     out = canvas.copy().astype(np.float32)
-    alpha_map = np.clip(m_roi * 0.88 + outer_glow * 0.65, 0.0, 1.0)[:, :, None] * opacity
+    alpha_map = np.clip(m_roi * 0.96 + outer_glow * 0.48 * holo_mix, 0.0, 1.0)[:, :, None] * opacity
     roi_dst = out[cy0:cy1, cx0:cx1]
-    out[cy0:cy1, cx0:cx1] = roi_dst * (1.0 - alpha_map) + np.clip(holo, 0.0, 255.0) * alpha_map
+    out[cy0:cy1, cx0:cx1] = roi_dst * (1.0 - alpha_map) + np.clip(body, 0.0, 255.0) * alpha_map
+    return np.clip(out, 0, 255).astype(np.uint8)
 
-    # Return updated frame + bounding box of visible fighter for target-lock brackets
-    ys, xs = np.where(m_roi > 0.35)
-    if len(xs) > 10:
-        bx0, by0 = int(cx0 + xs.min()), int(cy0 + ys.min())
-        bx1, by1 = int(cx0 + xs.max()), int(cy0 + ys.max())
+
+def draw_tornado_vortex_and_bomb_foot(
+    frame: np.ndarray,
+    idx: int,
+    spin_p: float,
+    fx_center: float,
+    fy_center: float,
+    foot_xy: tuple,
+    bomb_charge: float,
+) -> np.ndarray:
+    """Draw swirling 360-degree tornado wind ribbons + glowing plasma bomb charge on kicking foot!"""
+    out = frame.copy()
+
+    # 1. Swirling helical tornado rings around spinning airborne fighter
+    vortex_layer = out.copy()
+    for r_i, y_off in enumerate((-26, -6, 14, 32)):
+        ang_rot = int((idx * 28 + r_i * 55) % 360)
+        rx = int(36 + 14 * math.sin(r_i * 1.1 + spin_p * 3.0))
+        ry = int(9 + 3 * r_i)
+        col = (245, 240, 85) if r_i % 2 == 0 else (120, 215, 255)
+        cv2.ellipse(
+            vortex_layer,
+            (int(fx_center), int(fy_center + y_off)),
+            (rx, ry),
+            -10,
+            ang_rot,
+            ang_rot + 155,
+            col,
+            2 if r_i == 1 else 1,
+            cv2.LINE_AA,
+        )
+    out = cv2.addWeighted(vortex_layer, 0.55 * clamp01(spin_p * 1.5), out, 1.0 - 0.55 * clamp01(spin_p * 1.5), 0)
+
+    # 2. Bomb-foot thermobaric warhead charge & sweeping tornado kick slash arc!
+    if bomb_charge > 0.02:
+        kx, ky = int(foot_xy[0]), int(foot_xy[1])
+        bomb_layer = out.copy()
+
+        # Blazing crescent tornado-kick motion trail leading into the foot!
+        arc_span = int(35 + 95 * bomb_charge)
+        cv2.ellipse(
+            bomb_layer,
+            (int(fx_center + 14), int(ky + 12)),
+            (max(18, int(kx - fx_center - 8)), 26),
+            -16,
+            210 - arc_span,
+            218,
+            (40, 155, 255),
+            5,
+            cv2.LINE_AA,
+        )
+        cv2.ellipse(
+            bomb_layer,
+            (int(fx_center + 14), int(ky + 12)),
+            (max(18, int(kx - fx_center - 8)), 26),
+            -16,
+            215 - int(arc_span * 0.65),
+            218,
+            (215, 250, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+        # Glowing plasma bomb orb right on the fighter's kicking foot!
+        r_outer = int(8 + 13 * bomb_charge)
+        r_mid = int(5 + 8 * bomb_charge)
+        r_core = int(3 + 4 * bomb_charge)
+        cv2.circle(bomb_layer, (kx, ky), r_outer, (30, 110, 255), -1, cv2.LINE_AA)
+        cv2.circle(bomb_layer, (kx, ky), r_mid, (85, 215, 255), -1, cv2.LINE_AA)
+        cv2.circle(bomb_layer, (kx, ky), r_core, (240, 255, 255), -1, cv2.LINE_AA)
+
+        # Target lock reticle snapping onto the BIG AI CORP wall right ahead of his bomb-foot
+        if bomb_charge > 0.35:
+            tx, ty = 154, 82
+            ret_r = int(18 - 8 * bomb_charge)
+            cv2.circle(bomb_layer, (tx, ty), ret_r, (60, 190, 255), 1, cv2.LINE_AA)
+            cv2.line(bomb_layer, (tx - ret_r - 4, ty), (tx + ret_r + 4, ty), (60, 190, 255), 1, cv2.LINE_AA)
+            cv2.line(bomb_layer, (tx, ty - ret_r - 4), (tx, ty + ret_r + 4), (60, 190, 255), 1, cv2.LINE_AA)
+
+        out = cv2.addWeighted(bomb_layer, 0.84 * bomb_charge, out, 1.0 - 0.84 * bomb_charge, 0)
+
+    return out
+
+
+def _build_chest_emblem_rgba(w: int = 440, h: int = 200):
+    """
+    Pre-render the supersampled rebel chest inscription:
+        (Anarchy-A)Ireka.one
+        we help you break free
+    Returns (bgr_float, alpha_float) at (h, w) ready to project onto the fighter's chest!
+    """
+    bgr = np.zeros((h, w, 3), dtype=np.uint8)
+    alpha = np.zeros((h, w), dtype=np.uint8)
+
+    # 1. Draw iconic Anarchy-A ('(A)') on the left of 'Ireka.one'!
+    # Circle center at (74, 72), radius 34; piercing rebel 'A' legs & slashing crossbar extending outside ring!
+    acx, acy, ar = 74, 72, 33
+
+    def draw_anarchy_a(target, color, thick_scale: float = 1.0, extra_pad: int = 0):
+        t_ring = max(2, int(round(5 * thick_scale)) + extra_pad)
+        t_bar = max(2, int(round(6 * thick_scale)) + extra_pad)
+        # Rebel circle
+        cv2.circle(target, (acx, acy), ar, color, t_ring, cv2.LINE_AA)
+        # Left & right legs of 'A' (apex pokes 11px above circle, legs flare 9px past bottom of circle!)
+        apex = (acx + 1, acy - ar - 11)
+        leg_l = (acx - int(ar * 0.82), acy + ar + 9)
+        leg_r = (acx + int(ar * 0.84), acy + ar + 9)
+        cv2.line(target, apex, leg_l, color, t_bar, cv2.LINE_AA)
+        cv2.line(target, apex, leg_r, color, t_bar, cv2.LINE_AA)
+        # Slashing slightly-tilted rebel horizontal crossbar extending well outside the circle!
+        bar_l = (acx - ar - 13, acy + 8)
+        bar_r = (acx + ar + 14, acy + 3)
+        cv2.line(target, bar_l, bar_r, color, t_bar, cv2.LINE_AA)
+
+    # First stamp dark charcoal tattoo/stencil shadow border into bgr & alpha so it pops on bright skin
+    shadow_m = np.zeros((h, w), dtype=np.uint8)
+    draw_anarchy_a(shadow_m, 255, thick_scale=1.0, extra_pad=7)
+
+    core_m = np.zeros((h, w), dtype=np.uint8)
+    draw_anarchy_a(core_m, 255, thick_scale=1.0, extra_pad=0)
+
+    # Color the Anarchy-A: fiery rebel crimson-orange halo + incandescent white-amber core
+    halo_m = cv2.GaussianBlur(shadow_m, (9, 9), 0)
+    alpha = np.maximum(alpha, halo_m)
+    alpha = np.maximum(alpha, shadow_m)
+
+    # Dark outline base
+    bgr[shadow_m > 20] = (14, 12, 18)
+    # Fiery crimson-amber stroke
+    rim_only = (shadow_m > 40) & (core_m == 0)
+    bgr[rim_only] = (20, 45, 195)
+    # Bright rebel flame-white/amber core on Anarchy-A
+    bgr[core_m > 40] = (185, 240, 255)
+    draw_anarchy_a(bgr, (95, 195, 255), thick_scale=0.85, extra_pad=0)
+    draw_anarchy_a(bgr, (235, 252, 255), thick_scale=0.45, extra_pad=0)
+
+    # 2. Render crisp serif capital 'I' + "reka.one" next to Anarchy-A, and "we help you break free" underneath!
+    if HAS_PIL:
+        rgba = np.dstack([cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), alpha])
+        pil_im = Image.fromarray(rgba, mode="RGBA")
+        draw = ImageDraw.Draw(pil_im)
+
+        f_main = _load_font(52, bold=True)
+        f_sub = _load_font(30, bold=True)
+
+        # Draw unmistakable SERIF capital 'I' at x=128 (top bar, vertical stem, bottom bar) + "reka.one" at x=145!
+        ix_c, iy_top, iy_bot = 131, 49, 91
+        # Dark outline for serif 'I'
+        draw.rectangle([ix_c - 12, iy_top - 4, ix_c + 12, iy_top + 8], fill=(12, 10, 14, 248))
+        draw.rectangle([ix_c - 12, iy_bot - 8, ix_c + 12, iy_bot + 4], fill=(12, 10, 14, 248))
+        draw.rectangle([ix_c - 7, iy_top, ix_c + 7, iy_bot], fill=(12, 10, 14, 248))
+        # Cyan glow rim for serif 'I'
+        draw.rectangle([ix_c - 10, iy_top - 2, ix_c + 10, iy_top + 6], fill=(25, 185, 225, 255))
+        draw.rectangle([ix_c - 10, iy_bot - 6, ix_c + 10, iy_bot + 2], fill=(25, 185, 225, 255))
+        draw.rectangle([ix_c - 5, iy_top, ix_c + 5, iy_bot], fill=(25, 185, 225, 255))
+
+        tx_main, ty_main = 144, 41
+        for ox, oy in ((-4, 0), (4, 0), (0, -4), (0, 4), (-3, -3), (3, 3), (-3, 3), (3, -3)):
+            draw.text((tx_main + ox, ty_main + oy), "reka.one", font=f_main, fill=(12, 10, 14, 248))
+        for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+            draw.text((tx_main + ox, ty_main + oy), "reka.one", font=f_main, fill=(25, 185, 225, 255))
+        # Pure white core for serif 'I' + "reka.one"
+        draw.rectangle([ix_c - 8, iy_top, ix_c + 8, iy_top + 4], fill=(248, 254, 255, 255))
+        draw.rectangle([ix_c - 8, iy_bot - 4, ix_c + 8, iy_bot], fill=(248, 254, 255, 255))
+        draw.rectangle([ix_c - 3, iy_top, ix_c + 3, iy_bot], fill=(248, 254, 255, 255))
+        draw.text((tx_main, ty_main), "reka.one", font=f_main, fill=(248, 254, 255, 255))
+
+        # Subtitle: "we help you break free" positioned cleanly right below '(A)Ireka.one' (y = 118)
+        sub_txt = "we help you break free"
+        bb_s = draw.textbbox((0, 0), sub_txt, font=f_sub)
+        sw_txt = bb_s[2] - bb_s[0]
+        tx_sub = (w - sw_txt) // 2 - bb_s[0]
+        ty_sub = 120
+        for ox, oy in ((-4, 0), (4, 0), (0, -4), (0, 4), (-3, -3), (3, 3), (-3, 3), (3, -3)):
+            draw.text((tx_sub + ox, ty_sub + oy), sub_txt, font=f_sub, fill=(8, 8, 12, 252))
+        draw.text((tx_sub, ty_sub), sub_txt, font=f_sub, fill=(255, 235, 135, 255))
+
+        arr = np.array(pil_im)
+        bgr = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2BGR)
+        alpha = arr[:, :, 3]
     else:
-        bx0, by0, bx1, by1 = cx0, cy0, cx1, cy1
-    return np.clip(out, 0, 255).astype(np.uint8), (bx0, by0, bx1, by1)
+        cv2.putText(bgr, "Ireka.one", (122, 92), cv2.FONT_HERSHEY_DUPLEX, 1.65, (12, 12, 16), 7, cv2.LINE_AA)
+        cv2.putText(bgr, "Ireka.one", (122, 92), cv2.FONT_HERSHEY_DUPLEX, 1.65, (245, 252, 255), 3, cv2.LINE_AA)
+        cv2.putText(alpha, "Ireka.one", (122, 92), cv2.FONT_HERSHEY_DUPLEX, 1.65, 255, 7, cv2.LINE_AA)
+        cv2.putText(bgr, "we help you break free", (36, 158), cv2.FONT_HERSHEY_SIMPLEX, 0.88, (12, 12, 16), 5, cv2.LINE_AA)
+        cv2.putText(bgr, "we help you break free", (36, 158), cv2.FONT_HERSHEY_SIMPLEX, 0.88, (145, 232, 255), 2, cv2.LINE_AA)
+        cv2.putText(alpha, "we help you break free", (36, 158), cv2.FONT_HERSHEY_SIMPLEX, 0.88, 255, 5, cv2.LINE_AA)
+
+    return bgr.astype(np.float32), (alpha.astype(np.float32) / 255.0)
 
 
-def draw_target_reticle(frame: np.ndarray, bbox, alert: float):
-    """Draw dynamic AIcam YOLO/Radar target-lock corner brackets on the approaching fighter."""
-    bx0, by0, bx1, by1 = bbox
-    col = (
-        int(210 * (1.0 - alert) + 40 * alert),
-        int(250 * (1.0 - 0.3 * alert)),
-        int(40 * (1.0 - alert) + 255 * alert),
-    )
-    bl = max(7, min(16, (bx1 - bx0) // 5))
-    for sx, sy in ((bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)):
-        dx = bl if sx == bx0 else -bl
-        dy = bl if sy == by0 else -bl
-        cv2.line(frame, (sx, sy), (sx + dx, sy), col, 2, cv2.LINE_AA)
-        cv2.line(frame, (sx, sy), (sx, sy + dy), col, 2, cv2.LINE_AA)
-    # Chest / strike center crosshair
-    tx = (bx0 + bx1) // 2
-    ty = by0 + int((by1 - by0) * 0.34)
-    cv2.circle(frame, (tx, ty), 5, col, 1, cv2.LINE_AA)
+CHEST_EMBLEM_BGR, CHEST_EMBLEM_ALPHA = _build_chest_emblem_rgba()
 
 
-def render_act3_neural_eye(idx_local: int, total_local: int) -> np.ndarray:
+def render_hero_chest_zoom(
+    backdrop: np.ndarray,
+    bank: FighterSignatureBank,
+    zoom_p: float,
+    hold_p: float,
+    idx: int,
+) -> np.ndarray:
     """
-    Act III (frames 70..111): 3D AIcam Icosahedral Neural Core morphing into
-    the Cybernetic P4-EYE Iris, 8-blade shutter, focus lock & "AIcam" splash.
+    Render Act IV: Smooth camera dolly-zoom right onto the Fighter's bare chest (#22 1080p cutout)
+    with '(A)Ireka.one / we help you break free' locked physically onto his pectorals!
     """
-    W = H = 240
-    cx, cy = 120, 104
-    p = idx_local / max(1, total_local - 1)
+    H = W = 240
+    frame = backdrop.copy().astype(np.float32)
 
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    dx = xx - cx
-    dy = yy - cy
-    dist = np.sqrt(dx * dx + dy * dy)
-    angle = np.arctan2(dy, dx)
+    # Drifting victory embers & liberated cyan point-cloud sparks behind the fighter's shoulders
+    rng = np.random.default_rng(303)
+    for k in range(38):
+        bx = (rng.uniform(0, 240) - idx * rng.uniform(0.3, 1.1)) % 240
+        by = (rng.uniform(0, 240) - idx * rng.uniform(0.8, 2.1)) % 240
+        col = (240, 235, 65) if k % 2 == 0 else (45, 165, 255)
+        cv2.circle(frame, (int(bx), int(by)), 1 if k % 3 else 2, col, -1, cv2.LINE_AA)
 
-    glow_strength = ease_out_cubic(min(1.0, p / 0.30))
-    bg_glow = np.exp(-(dist * dist) / (2.0 * (60.0 + 28.0 * glow_strength) ** 2))
-    img = np.zeros((H, W, 3), dtype=np.float32)
-    img[:, :, 0] = 16.0 + 100.0 * bg_glow * glow_strength
-    img[:, :, 1] = 10.0 + 70.0 * bg_glow * glow_strength
-    img[:, :, 2] = 6.0  + 24.0 * bg_glow * glow_strength
+    hero_bgr = bank.hero_bgr    # (440, 360, 3) native 1080p upper-body cutout!
+    hero_mask = bank.hero_mask  # (440, 360)
 
-    for r0 in (44, 70, 96):
-        ring = np.exp(-((dist - r0) ** 2) / 1.8)
-        img[:, :, 0] += 34.0 * ring * glow_strength
-        img[:, :, 1] += 44.0 * ring * glow_strength
+    # Smooth exponential dolly-zoom from medium hero shot (zoom_p=0) -> upper-chest close-up (zoom_p=1)
+    z_curve = ease_in_out(zoom_p) + 0.04 * hold_p  # gentle continued micro-push during final hold!
+    # In hero_bgr (360 x 440), the broad open upper-mid pectorals sit at (180, 184), well above hands (y~285)!
+    chest_u, chest_v = 180.0, 184.0
+    scale = 0.44 + 0.47 * z_curve  # tw grows from 158px -> 334px (framing jawline, collarbones & broad pecs!)
 
-    # Cybernetic iris energy fibers (p=0.14..1.0)
-    iris_open = ease_in_out((p - 0.10) / 0.38)
-    iris_r_outer = 60.0 * iris_open
-    iris_r_inner = 19.0 * iris_open + 4.0 * math.sin(p * math.pi * 3.0) * iris_open
-    if iris_open > 0.02:
-        spin = p * 3.6
-        fibers = 0.5 + 0.5 * np.sin(angle * 24.0 + spin * 3.0 + dist * 0.14)
-        fibers2 = 0.5 + 0.5 * np.cos(angle * 12.0 - spin * 2.0 - dist * 0.09)
-        iris_band = ((dist >= iris_r_inner) & (dist <= iris_r_outer)).astype(np.float32)
-        radial_env = np.clip(
-            1.0 - np.abs(dist - (iris_r_inner + iris_r_outer) * 0.5) / max(1.0, (iris_r_outer - iris_r_inner) * 0.52),
-            0.0, 1.0,
+    # Target screen coordinates for chest center: dead-center (120, 114) so hands stay cleanly below text
+    scr_cx = 120.0
+    scr_cy = 122.0 - 8.0 * ease_in_out(zoom_p)
+
+    tw = int(round(360 * scale))
+    th = int(round(440 * scale))
+    x0 = int(round(scr_cx - chest_u * scale))
+    y0 = int(round(scr_cy - chest_v * scale))
+
+    # 1. Stamp the '(A)Ireka.one / we help you break free' inscription DIRECTLY onto a copy of hero_bgr
+    # in chest-space BEFORE scaling, so it moves/scales with subpixel precision locked to his chest skin!
+    hero_canvas = hero_bgr.astype(np.float32).copy()
+    ew_dst, eh_dst = 248, 112
+    ex0 = int(round(chest_u - ew_dst * 0.5))
+    ey0 = int(round(chest_v - eh_dst * 0.48))
+
+    emb_bgr = cv2.resize(CHEST_EMBLEM_BGR, (ew_dst, eh_dst), interpolation=cv2.INTER_AREA)
+    emb_alp = cv2.resize(CHEST_EMBLEM_ALPHA, (ew_dst, eh_dst), interpolation=cv2.INTER_AREA)
+
+    # Modulate slightly by underlying pectoral skin luminance so muscle contour & lighting show naturally,
+    # while keeping text core razor-sharp and ultra-high contrast!
+    skin_patch = hero_canvas[ey0:ey0 + eh_dst, ex0:ex0 + ew_dst]
+    skin_luma = (0.114 * skin_patch[:, :, 0] + 0.587 * skin_patch[:, :, 1] + 0.299 * skin_patch[:, :, 2]) / 255.0
+    contour_shade = np.clip(0.80 + 0.32 * skin_luma, 0.78, 1.12)[:, :, None]
+
+    # Traveling bright rebel glint across '(A)Ireka.one' during hero chest hold!
+    if hold_p > 0.05:
+        gx_grid = np.linspace(0.0, 1.0, ew_dst, dtype=np.float32)[None, :]
+        glint_pos = -0.2 + hold_p * 1.45
+        glint = np.exp(-((gx_grid - glint_pos) ** 2) / 0.012)[:, :, None] * 85.0
+    else:
+        glint = 0.0
+
+    emb_lit = np.clip(emb_bgr * contour_shade + glint, 0.0, 255.0)
+    # Keep emblem strictly inside fighter body mask
+    body_clip = np.clip(hero_mask[ey0:ey0 + eh_dst, ex0:ex0 + ew_dst].astype(np.float32) / 200.0, 0.0, 1.0)
+    a3 = (emb_alp * body_clip * clamp01(0.55 + 0.65 * zoom_p))[:, :, None]
+    hero_canvas[ey0:ey0 + eh_dst, ex0:ex0 + ew_dst] = skin_patch * (1.0 - a3) + emb_lit * a3
+
+    # 2. Resize & composite the hero fighter onto the 240x240 frame
+    hero_scaled = cv2.resize(np.clip(hero_canvas, 0, 255).astype(np.uint8), (tw, th), interpolation=cv2.INTER_AREA)
+    mask_scaled = cv2.resize(hero_mask, (tw, th), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+
+    cx0, cy0 = max(0, x0), max(0, y0)
+    cx1, cy1 = min(W, x0 + tw), min(H, y0 + th)
+    if cx1 > cx0 and cy1 > cy0:
+        sx0, sy0 = cx0 - x0, cy0 - y0
+        sx1, sy1 = sx0 + (cx1 - cx0), sy0 + (cy1 - cy0)
+        h_roi = hero_scaled[sy0:sy1, sx0:sx1].astype(np.float32)
+        m_roi = np.clip((mask_scaled[sy0:sy1, sx0:sx1] - 0.12) / 0.75, 0.0, 1.0)
+
+        # Subtle dual cyber-cyan (left) & rebel-ember (right) shoulder rim light
+        m_u8 = (m_roi * 255.0).astype(np.uint8)
+        rim = cv2.GaussianBlur(
+            cv2.morphologyEx(m_u8, cv2.MORPH_GRADIENT, np.ones((2, 2), np.uint8)).astype(np.float32) / 255.0,
+            (3, 3),
+            0,
         )
-        energy = iris_band * (0.35 + 0.65 * fibers * 0.7 + 0.3 * fibers2) * (0.35 + 0.65 * radial_env)
-        inner_blend = np.clip(1.0 - (dist - iris_r_inner) / max(1.0, iris_r_outer - iris_r_inner), 0.0, 1.0) ** 2
-        img[:, :, 0] += (230.0 * (1.0 - 0.5 * inner_blend)) * energy
-        img[:, :, 1] += (250.0 * (0.85 + 0.15 * inner_blend)) * energy
-        img[:, :, 2] += (45.0 + 210.0 * inner_blend) * energy
+        x_ramp = np.linspace(0.0, 1.0, cx1 - cx0, dtype=np.float32)[None, :]
+        h_roi[:, :, 0] += rim * (180.0 * (1.0 - x_ramp))
+        h_roi[:, :, 1] += rim * 145.0
+        h_roi[:, :, 2] += rim * (215.0 * x_ramp)
 
-        pupil = (dist < iris_r_inner).astype(np.float32)
-        img *= (1.0 - 0.92 * pupil[:, :, None])
-        spec_d = np.sqrt((xx - (cx - 10)) ** 2 + (yy - (cy - 10)) ** 2)
-        spec = np.exp(-(spec_d * spec_d) / 18.0) * iris_open
-        img += 255.0 * spec[:, :, None]
+        dst_roi = frame[cy0:cy1, cx0:cx1]
+        frame[cy0:cy1, cx0:cx1] = dst_roi * (1.0 - m_roi[:, :, None]) + np.clip(h_roi, 0, 255) * m_roi[:, :, None]
 
-        rim = np.exp(-((dist - iris_r_outer) ** 2) / 3.5) * iris_open
-        img[:, :, 0] += 255.0 * rim
-        img[:, :, 1] += 245.0 * rim
-        img[:, :, 2] += 95.0 * rim
+    out = np.clip(frame, 0, 255).astype(np.uint8)
 
-    frame = np.clip(img, 0, 255).astype(np.uint8)
+    # Sleek minimal AIcam OS micro-tag at bottom edge during final hold
+    if hold_p > 0.15:
+        ta = clamp01((hold_p - 0.15) / 0.35)
+        bar_layer = out.copy()
+        cv2.rectangle(bar_layer, (0, 224), (240, 240), (8, 8, 12), -1)
+        out = cv2.addWeighted(bar_layer, 0.62 * ta, out, 1.0 - 0.62 * ta, 0)
+        c_tag = (int(225 * ta), int(245 * ta), int(65 * ta))
+        cv2.putText(out, "AIcam // ESP32-P4", (52, 235), cv2.FONT_HERSHEY_SIMPLEX, 0.42, c_tag, 1, cv2.LINE_AA)
 
-    # Mechanical 8-blade shutter opening early in Act III (p=0.0..0.38)
-    blade_close = 1.0 - ease_out_cubic(p / 0.36)
-    if blade_close > 0.01:
-        r_ap = int(6 + 70 * (1.0 - blade_close))
-        overlay = frame.copy()
-        rot = p * 1.3
-        for b in range(8):
-            a0 = rot + b * (2.0 * math.pi / 8.0)
-            a1 = a0 + (2.0 * math.pi / 8.0) * 0.96
-            p0 = (int(cx + r_ap * math.cos(a0)), int(cy + r_ap * math.sin(a0)))
-            p1 = (int(cx + 92 * math.cos(a0 + 0.35)), int(cy + 92 * math.sin(a0 + 0.35)))
-            p2 = (int(cx + 92 * math.cos(a1 + 0.35)), int(cy + 92 * math.sin(a1 + 0.35)))
-            p3 = (int(cx + r_ap * math.cos(a1)), int(cy + r_ap * math.sin(a1)))
-            pts = np.array([p0, p1, p2, p3], dtype=np.int32)
-            cv2.fillConvexPoly(overlay, pts, (26, 20, 14), cv2.LINE_AA)
-            cv2.polylines(overlay, [pts], True, (220, 210, 50), 1, cv2.LINE_AA)
-        alpha_b = min(0.90, blade_close * 1.1)
-        frame = cv2.addWeighted(overlay, alpha_b, frame, 1.0 - alpha_b, 0)
-
-    # 3D Rotating Icosahedral AIcam Neural Core (prominent p=0.0..0.55, settles into pupil core)
-    core_alpha = 1.0 - 0.55 * ease_in_out((p - 0.38) / 0.40)
-    core_rad = 46.0 * (1.0 - 0.55 * ease_in_out((p - 0.22) / 0.42))
-    ry = p * 3.4
-    rx = 0.45 + p * 1.7
-    cy_r, sy_r = math.cos(ry), math.sin(ry)
-    cx_r, sx_r = math.cos(rx), math.sin(rx)
-    proj = []
-    for vx, vy, vz in _ICO_V:
-        x1 = vx * cy_r + vz * sy_r
-        z1 = -vx * sy_r + vz * cy_r
-        y2 = vy * cx_r - z1 * sx_r
-        z2 = vy * sx_r + z1 * cx_r
-        persp = 3.2 / (3.2 + z2 * 0.55)
-        px = int(round(cx + x1 * core_rad * persp))
-        py = int(round(cy + y2 * core_rad * persp))
-        proj.append((px, py, z2))
-
-    core_layer = frame.copy()
-    for i, j in _ICO_EDGES:
-        z_avg = 0.5 * (proj[i][2] + proj[j][2])
-        bright = 0.55 + 0.45 * clamp01((z_avg + 1.0) * 0.5)
-        ecol = (int(240 * bright), int(255 * bright), int(95 * bright))
-        cv2.line(core_layer, (proj[i][0], proj[i][1]), (proj[j][0], proj[j][1]), ecol, 1, cv2.LINE_AA)
-    for px, py, z2 in proj:
-        ncol = (140, 255, 255) if z2 > 0 else (180, 210, 40)
-        cv2.circle(core_layer, (px, py), 2, ncol, -1, cv2.LINE_AA)
-    frame = cv2.addWeighted(core_layer, core_alpha, frame, 1.0 - core_alpha, 0)
-
-    # Spinning precision reticle arcs + 4 corner focus lock brackets
-    ret_a = min(1.0, p / 0.25)
-    ang_deg = int(p * 260)
-    col_cyan = (int(225 * ret_a), int(248 * ret_a), int(35 * ret_a))
-    col_teal = (int(165 * ret_a), int(190 * ret_a), int(25 * ret_a))
-    cv2.ellipse(frame, (cx, cy), (72, 72), ang_deg, 0, 58, col_cyan, 2, cv2.LINE_AA)
-    cv2.ellipse(frame, (cx, cy), (72, 72), ang_deg + 180, 0, 58, col_cyan, 2, cv2.LINE_AA)
-    cv2.ellipse(frame, (cx, cy), (80, 80), -int(ang_deg * 1.3), 20, 95, col_teal, 1, cv2.LINE_AA)
-    cv2.ellipse(frame, (cx, cy), (80, 80), -int(ang_deg * 1.3) + 180, 20, 95, col_teal, 1, cv2.LINE_AA)
-
-    lock = ease_out_cubic((p - 0.22) / 0.30)
-    pad = int(26 + 20 * (1.0 - lock))
-    blen = 14
-    bcol = (240, 250, 70) if lock > 0.85 else (170, 195, 40)
-    for sx, sy in ((pad, pad - 10), (W - pad, pad - 10), (pad, H - pad - 28), (W - pad, H - pad - 28)):
-        dx_s = blen if sx < cx else -blen
-        dy_s = blen if sy < cy else -blen
-        cv2.line(frame, (sx, sy), (sx + dx_s, sy), bcol, 2, cv2.LINE_AA)
-        cv2.line(frame, (sx, sy), (sx, sy + dy_s), bcol, 2, cv2.LINE_AA)
-
-    # Laser optical scanline sweep during focus lock
-    if 0.24 < p < 0.62:
-        sp = (p - 0.24) / 0.38
-        sy = int(22 + sp * 162)
-        cv2.line(frame, (18, sy), (W - 18, sy), (245, 255, 150), 1, cv2.LINE_AA)
-
-    # Bold AIcam typography ("AI" in electric cyan with serif capital I + "cam" in pure white)
-    if p > 0.28:
-        ta = ease_out_cubic((p - 0.28) / 0.25)
-        c_ai = (int(240 * ta), int(250 * ta), int(40 * ta))
-        c_cam = (int(245 * ta), int(252 * ta), int(255 * ta))
-        c2 = (int(215 * ta), int(248 * ta), int(20 * ta))
-        cv2.putText(frame, "A", (71, 203), cv2.FONT_HERSHEY_DUPLEX, 0.92, c_ai, 2, cv2.LINE_AA)
-        # Crisp serif capital 'I' with tight kerning so "AIcam" reads cleanly
-        cv2.line(frame, (96, 182), (96, 203), c_ai, 2, cv2.LINE_AA)
-        cv2.line(frame, (92, 182), (100, 182), c_ai, 2, cv2.LINE_AA)
-        cv2.line(frame, (92, 203), (100, 203), c_ai, 2, cv2.LINE_AA)
-        cv2.putText(frame, "cam", (103, 203), cv2.FONT_HERSHEY_DUPLEX, 0.92, c_cam, 2, cv2.LINE_AA)
-        cv2.putText(frame, "ESP32-P4 NEURAL VISION", (30, 223), cv2.FONT_HERSHEY_SIMPLEX, 0.44, c2, 1, cv2.LINE_AA)
-
-        bar_w = int(180 * ease_in_out((p - 0.28) / 0.56))
-        cv2.rectangle(frame, (30, 231), (210, 235), (50, 55, 70), -1)
-        if bar_w > 0:
-            cv2.rectangle(frame, (30, 231), (30 + bar_w, 235), (212, 245, 0), -1)
-
-    return frame
+    return out
 
 
-def render_story_frame(idx: int, total: int, bank: FighterSignatureBank) -> np.ndarray:
-    """Render frame `idx` (0..total-1) of the 3-act Fighter Elbow-Strike -> AIcam Boot Movie."""
-    W = H = 240
+class BootMovieDirector:
+    """Orchestrates all 4 acts across the 240x240 @ 24fps timeline."""
 
-    # Define act boundaries (scaled proportionally if total != 112)
-    f_strike_start = int(round(total * 44 / 112.0))   # 44: elbow strike begins
-    f_impact = int(round(total * 54 / 112.0))         # 54: elbow smashes radar!
-    f_act3_start = int(round(total * 68 / 112.0))     # 68: neural core & optical HUD
+    def __init__(self, bank: FighterSignatureBank):
+        self.bank = bank
+        self.pc_rig = PointCloudFighterRig(bank)
+        self.building = BigAiCorpBuilding()
 
-    # =========================================================================
-    # ACT I & II-A: Fighter Signature Approaching -> Close-Range Elbow Strike
-    # =========================================================================
-    if idx < f_impact:
-        frame = np.zeros((H, W, 3), dtype=np.uint8)
-        frame[:, :] = (14, 10, 6)
+    def render_frame(self, idx: int, total: int = 144) -> np.ndarray:
+        W = H = 240
 
-        if idx < f_strike_start:
-            # Approaching phase: 360.mp4 frames #6 -> #51
-            u = idx / max(1, f_strike_start - 1)
-            src_f = 6.0 + u * 45.0
-            # Smooth exponential approach: far (0.36 @ 3.2m) -> close guard (1.22 @ 0.32m)
-            approach = ease_in_out(u)
-            scale = 0.36 + 0.86 * (approach ** 1.15)
-            # As fighter grows larger than screen, smoothly shift anchor toward chest/head/fists
-            anchor_y = 0.48 - 0.22 * ease_in_out((u - 0.35) / 0.65)
-            dist_m = 3.20 - 2.88 * approach
-            alert = ease_in_cubic((u - 0.55) / 0.45)
-            x_shift = 0
-        else:
-            # Elbow strike phase: 360.mp4 frames #51 -> #58 (horizontal Muay Thai elbow slash!)
-            u_s = (idx - f_strike_start) / max(1, f_impact - f_strike_start)
-            src_f = 51.0 + u_s * 7.0
-            scale = 1.22 + 0.28 * ease_out_cubic(u_s)
-            anchor_y = 0.26 - 0.03 * u_s
-            dist_m = max(0.05, 0.32 * (1.0 - u_s))
-            alert = 1.0
-            x_shift = int(round(8.0 * ease_in_cubic(u_s)))
+        # Proportional act boundaries (default 144 frames = 6.00s @ 24fps)
+        f_pc_end = int(round(total * 38 / 144.0))       # 0..37  : Point-cloud builds fighter
+        f_impact = int(round(total * 62 / 144.0))       # 38..61 : 360 Tornado kick -> bomb impact at 62!
+        f_zoom_start = int(round(total * 88 / 144.0))   # 62..87 : BIG AI CORP explodes & collapses!
+        f_hold_start = int(round(total * 114 / 144.0))  # 88..113: Dolly-zoom to fighter's chest; 114..143: Hold!
 
-        sweep_deg = (idx * 17.0) % 360.0
-        frame = draw_radar_hud(frame, idx, dist_m=dist_m, alert=alert, sweep_deg=sweep_deg, alpha=0.85, show_text=False)
+        # =====================================================================
+        # ACT I: Swirling 3D Point-Cloud Builds the Fighter + BIG AI CORP Looms
+        # =====================================================================
+        if idx < f_pc_end:
+            p = idx / float(max(1, f_pc_end - 1))
+            frame = draw_cyber_backdrop(idx, horizon_y=198, aftermath=0.0)
+            frame = self.building.draw_intact(frame, idx)
 
-        luma, mask = bank.sample(src_f)
-        frame, bbox = composite_fighter_signature(
-            frame, luma, mask,
-            scale=scale, anchor_y_ratio=anchor_y,
-            alert=alert, scan_phase=idx / 24.0,
-            opacity=1.0, x_shift=x_shift,
-        )
-        # Overlay translucent foreground 60GHz radar glass screen right IN FRONT of the fighter!
-        frame = draw_radar_hud(frame, idx, dist_m=dist_m, alert=alert, sweep_deg=sweep_deg, alpha=0.42, show_text=True)
-        draw_target_reticle(frame, bbox, alert=alert)
+            # Fighter pose progresses from bow/stance (#18 -> #45 -> #63) on the left (x_center=64)
+            src_f = 18.0 + ease_in_out(max(0.0, (p - 0.35) / 0.65)) * 45.0
+            luma, mask, _ = self.bank.sample(src_f)
+            fw, fh = 84, 148
+            fx0, fy0 = 22, 58
 
-        # Blazing kinetic elbow motion-arc during final 6 frames before impact!
-        if idx >= f_impact - 6:
-            ep = (idx - (f_impact - 6)) / 6.0
-            arc_layer = frame.copy()
-            span = int(20 + 85 * ep)
-            cv2.ellipse(arc_layer, (118, 108), (58, 26), -8, 185, 185 + span, (80, 240, 255), 4, cv2.LINE_AA)
-            cv2.ellipse(arc_layer, (118, 108), (58, 26), -8, 200, 185 + span, (255, 255, 255), 2, cv2.LINE_AA)
-            frame = cv2.addWeighted(arc_layer, 0.78 * ep, frame, 1.0 - 0.78 * ep, 0)
+            # Materialization laser scan sweeps down from head (fy0) to feet (fy0+fh) during p in [0.42..0.92]
+            if p > 0.40:
+                scan_p = clamp01((p - 0.40) / 0.50)
+                scan_y = int(round(fy0 + scan_p * (fh + 10)))
+                frame = composite_fighter(
+                    frame, luma, mask,
+                    x0=fx0, y0=fy0, tw=fw, th=fh,
+                    holo_mix=1.0 - 0.55 * scan_p,
+                    fire_rim=0.0,
+                    scan_y=scan_y,
+                    opacity=clamp01((p - 0.38) / 0.25),
+                )
+            else:
+                scan_y = -1
 
-    # =========================================================================
-    # ACT II-B: IMPACT! Radar Shatters & Explodes into Shards
-    # =========================================================================
-    elif idx < f_act3_start + 8:
-        dt = idx - f_impact  # frames since impact (0..21)
-        shatter_p = dt / float(max(1, (f_act3_start + 8) - f_impact))
+            # Render 3D swirling LiDAR point-cloud particles converging onto the fighter!
+            pc_conv = clamp01(p / 0.68)
+            pc_fade = 1.0 - 0.62 * clamp01((p - 0.62) / 0.38)
+            frame = self.pc_rig.render(
+                frame, p_global=pc_conv,
+                target_x0=fx0, target_y0=fy0, target_w=fw, target_h=fh,
+                fade_alpha=pc_fade,
+            )
 
-        # Base frame: transition into Act III emerging beneath the exploding radar after f_act3_start
-        if idx >= f_act3_start:
-            frame = render_act3_neural_eye(idx - f_act3_start, total - f_act3_start)
-        else:
-            frame = np.zeros((H, W, 3), dtype=np.uint8)
-            frame[:, :] = (16, 11, 8)
+            # Glowing horizontal LiDAR scanline pass during solidification
+            if 0.40 < p < 0.92 and 0 <= scan_y < H:
+                cv2.line(frame, (12, scan_y), (124, scan_y), (220, 255, 190), 2, cv2.LINE_AA)
+                cv2.putText(frame, "3D POINTCLOUD LOCK", (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (210, 245, 70), 1, cv2.LINE_AA)
 
-        ix, iy = 132, 104
+        # =====================================================================
+        # ACT II: 360-Degree Airborne Tornado Kick & Bomb-Foot Ignition!
+        # =====================================================================
+        elif idx < f_impact:
+            u = (idx - f_pc_end) / float(max(1, f_impact - f_pc_end))
+            frame = draw_cyber_backdrop(idx, horizon_y=198, aftermath=0.0)
+            frame = self.building.draw_intact(frame, idx)
 
-        # Fighter follow-through silhouette dissipating in the blast (first 9 frames post-impact)
-        if dt < 10:
-            f_op = max(0.0, 1.0 - dt / 9.5)
-            luma, mask = bank.sample(min(63.5, 58.0 + dt * 0.55))
-            frame, _ = composite_fighter_signature(
+            # Sample real 360.mp4 tornado kick frames #64.0 -> #115.0!
+            src_f = 64.0 + u * 51.0
+            luma, mask, bbox = self.bank.sample(src_f)
+
+            # Preserve true aspect ratio of each dynamic spinning/kicking pose & real airborne jump elevation!
+            bw_1080 = max(200.0, float(bbox[2] - bbox[0]))
+            bh_1080 = max(300.0, float(bbox[3] - bbox[1]))
+            # Scale relative to standing height ~1520px -> 148px on 240x240 screen
+            px_scale = 148.0 / 1500.0
+            fw = int(round(bw_1080 * px_scale * (1.0 + 0.14 * u)))
+            fh = int(round(bh_1080 * px_scale * (1.0 + 0.14 * u)))
+
+            # Fighter leaps upward & lunges right so at u->1.0 (#115) his kicking foot reaches (154, 82) on BIG AI CORP!
+            jump_lift = math.sin(clamp01((u - 0.18) / 0.82) * math.pi * 0.68) * 38.0
+            fx_center = 64.0 + 44.0 * ease_in_out(u)
+            fy_bottom = 206.0 - jump_lift
+            fx0 = int(round(fx_center - fw * 0.5))
+            fy0 = int(round(fy_bottom - fh))
+
+            bomb_charge = clamp01((u - 0.58) / 0.42)
+            frame = composite_fighter(
                 frame, luma, mask,
-                scale=1.50 + dt * 0.02, anchor_y_ratio=0.23,
-                alert=1.0, scan_phase=idx / 24.0,
-                opacity=f_op * 0.85, x_shift=8 + dt,
+                x0=fx0, y0=fy0, tw=fw, th=fh,
+                holo_mix=0.42 * (1.0 - 0.6 * u),
+                fire_rim=0.75 * bomb_charge,
+                opacity=1.0,
             )
 
-        # Frame 0..3 of impact: spiderweb glass cracks across the frozen radar + blinding shockwave
-        if dt <= 4:
-            crack_alpha = 1.0 - dt / 5.0
-            crack_layer = draw_radar_hud(
-                frame.copy(), idx, dist_m=0.0, alert=1.0,
-                sweep_deg=(f_impact * 17.0) % 360.0, alpha=0.85, show_text=False,
+            # Kicking foot position on right upper corner of fighter bbox during kick extension (#109..#115)
+            foot_x = fx0 + fw * (0.72 + 0.25 * bomb_charge)
+            foot_y = fy0 + fh * (0.48 - 0.28 * bomb_charge)
+            frame = draw_tornado_vortex_and_bomb_foot(
+                frame, idx,
+                spin_p=u,
+                fx_center=fx_center,
+                fy_center=fy0 + fh * 0.48,
+                foot_xy=(foot_x, foot_y),
+                bomb_charge=bomb_charge,
             )
-            for pts in CRACKS:
-                n_seg = min(len(pts), 3 + dt * 2)
-                for s in range(n_seg - 1):
-                    thick = 2 if s < 2 else 1
-                    cv2.line(crack_layer, pts[s], pts[s + 1], (235, 255, 255), thick, cv2.LINE_AA)
-            frame = cv2.addWeighted(crack_layer, crack_alpha, frame, 1.0 - crack_alpha, 0)
 
-        # Expanding kinetic shockwave rings
-        if dt < 11:
-            r_shock = int(10 + dt * 15)
-            sw_a = max(0.0, 1.0 - dt / 10.5)
-            sw_layer = frame.copy()
-            cv2.circle(sw_layer, (ix, iy), r_shock, (140, 245, 255), max(1, int(4 * sw_a)), cv2.LINE_AA)
-            cv2.circle(sw_layer, (ix, iy), max(2, r_shock - 10), (255, 245, 120), 1, cv2.LINE_AA)
-            frame = cv2.addWeighted(sw_layer, sw_a, frame, 1.0 - sw_a, 0)
+        # =====================================================================
+        # ACT III: BOMB-FOOT DETONATION — "BIG AI CORP" Shatters & Explodes!
+        # =====================================================================
+        elif idx < f_zoom_start:
+            dt = float(idx - f_impact)
+            aftermath = clamp01(dt / 18.0)
+            frame = draw_cyber_backdrop(idx, horizon_y=198, aftermath=aftermath)
 
-        # Flying shattered radar glass/HUD polygonal shards & sparks
-        shard_alpha = clamp01(1.18 - shatter_p * 1.22)
-        if shard_alpha > 0.02:
-            sh_layer = frame.copy()
-            for sh in SHARDS:
-                px = sh["x"] + sh["vx"] * dt
-                py = sh["y"] + sh["vy"] * dt + 0.14 * (dt ** 2)
-                if -24 <= px <= W + 24 and -24 <= py <= H + 24:
-                    ang = sh["spin"] * dt
-                    ca, sa = math.cos(ang), math.sin(ang)
-                    poly = []
-                    for vx, vy in sh["verts"]:
-                        rx = px + vx * ca - vy * sa
-                        ry = py + vx * sa + vy * ca
-                        poly.append([int(round(rx)), int(round(ry))])
-                    pts_arr = np.array(poly, dtype=np.int32)
-                    fill_c = (45, 130, 210) if sh["hot"] else (85, 110, 25)
-                    edge_c = (150, 245, 255) if sh["hot"] else (235, 250, 85)
-                    cv2.fillConvexPoly(sh_layer, pts_arr, fill_c, cv2.LINE_AA)
-                    cv2.polylines(sh_layer, [pts_arr], True, edge_c, 1, cv2.LINE_AA)
-            frame = cv2.addWeighted(sh_layer, shard_alpha, frame, 1.0 - shard_alpha, 0)
+            # Fighter holds airborne tornado kick follow-through (dt=0..10), then drops into hero landing!
+            if dt < 16:
+                src_f = min(116.0, 115.0 + dt * 0.1)
+                luma, mask, bbox = self.bank.sample(src_f)
+                px_scale = (148.0 / 1500.0) * 1.14
+                fw = int(round(float(bbox[2] - bbox[0]) * px_scale))
+                fh = int(round(float(bbox[3] - bbox[1]) * px_scale))
+                # Lands smoothly downward and slightly toward center
+                drop = ease_in_cubic(max(0.0, (dt - 4.0) / 12.0)) * 34.0
+                fx0 = int(round(108.0 - dt * 0.6 - fw * 0.5))
+                fy0 = int(round(168.0 + drop - fh))
+                f_op = clamp01(1.0 - (dt - 10.0) / 6.0)
+                frame = composite_fighter(
+                    frame, luma, mask,
+                    x0=fx0, y0=fy0, tw=fw, th=fh,
+                    holo_mix=0.15,
+                    fire_rim=clamp01(1.0 - dt / 14.0),
+                    opacity=f_op,
+                )
 
-        # Impact flash on frame 0..1 + chromatic RGB glitch scanlines + "RADAR DESTROYED" alert
-        if dt == 0:
-            flash = np.full_like(frame, 255)
-            cv2.circle(flash, (ix, iy), 70, (220, 255, 255), -1)
-            frame = cv2.addWeighted(flash, 0.72, frame, 0.28, 0)
-        elif dt == 1:
-            flash = np.full_like(frame, 240)
-            frame = cv2.addWeighted(flash, 0.30, frame, 0.70, 0)
+            # Cross-fade hero standing fighter (#22) emerging through the smoke from dt=11..25!
+            if dt >= 10:
+                hero_in = clamp01((dt - 10.0) / 11.0)
+                hero_frame = render_hero_chest_zoom(frame, self.bank, zoom_p=0.0, hold_p=0.0, idx=idx)
+                frame = cv2.addWeighted(hero_frame, hero_in, frame, 1.0 - hero_in, 0)
 
-        if 1 <= dt <= 9:
-            # Horizontal RGB glitch shift slices
-            shift = max(1, (10 - dt) // 2)
-            for gy in (42, 96, 148, 192):
-                y_end = min(H, gy + 10)
-                frame[gy:y_end, shift:, 2] = frame[gy:y_end, :-shift, 2]
-                frame[gy:y_end, :-shift, 0] = frame[gy:y_end, shift:, 0]
-            if dt % 2 == 1 or dt < 6:
-                cv2.putText(frame, "RADAR DESTROYED", (34, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (70, 230, 255), 2, cv2.LINE_AA)
+            # Render exploding BIG AI CORP Voronoi chunks, fireballs & shockwaves OVER scene!
+            frame = self.building.draw_exploding(frame, dt)
 
-    # =========================================================================
-    # ACT III: Clean 3D AIcam Neural Core + Cybernetic P4-EYE Boot Movie
-    # =========================================================================
-    else:
-        frame = render_act3_neural_eye(idx - f_act3_start, total - f_act3_start)
+            # Damped high-energy camera shake from the bomb-foot detonation (first 9 frames)!
+            if 1 <= dt <= 9:
+                amp = (10.0 - dt) * 0.85
+                sx = int(round(amp * math.sin(dt * 2.7)))
+                sy = int(round(amp * math.cos(dt * 3.4)))
+                M_sh = np.float32([[1, 0, sx], [0, 1, sy]])
+                frame = cv2.warpAffine(frame, M_sh, (W, H), borderMode=cv2.BORDER_REPLICATE)
 
-    # Smooth fade-in (first 5 frames) and fade-out (last 7 frames)
-    fade = 1.0
-    if idx < 5:
-        fade = (idx + 1) / 5.0
-    elif idx > total - 8:
-        fade = max(0.0, (total - 1 - idx) / 7.0)
-    if fade < 0.999:
-        frame = (frame.astype(np.float32) * fade).astype(np.uint8)
+        # =====================================================================
+        # ACT IV: Dolly-Zoom to Fighter's Chest: (A)Ireka.one - we help you break free
+        # =====================================================================
+        else:
+            zoom_p = clamp01((idx - f_zoom_start) / float(max(1, f_hold_start - f_zoom_start)))
+            hold_p = clamp01((idx - f_hold_start) / float(max(1, (total - 1) - f_hold_start)))
 
-    return frame
+            bg = draw_cyber_backdrop(idx, horizon_y=235, aftermath=1.0)
+            frame = render_hero_chest_zoom(bg, self.bank, zoom_p=zoom_p, hold_p=hold_p, idx=idx)
+
+            # Trailing late rubble embers during first 6 frames of zoom
+            dt = float(idx - f_impact)
+            if dt < 32:
+                frame = self.building.draw_exploding(frame, dt)
+
+        # Smooth fade-in (first 5 frames) and clean fade-out (final 6 frames)
+        fade = 1.0
+        if idx < 5:
+            fade = (idx + 1) / 5.0
+        elif idx > total - 7:
+            fade = max(0.0, (total - 1 - idx) / 6.0)
+        if fade < 0.999:
+            frame = (frame.astype(np.float32) * fade).astype(np.uint8)
+
+        return frame
 
 
-def generate_builtin(out_path: str, frames: int = 112, quality: int = 78) -> None:
+def generate_builtin(
+    out_path: str,
+    frames: int = 144,
+    quality: int = 77,
+    preview_mp4: str = "",
+) -> None:
     bank = FighterSignatureBank(SIGNATURE_NPZ)
+    director = BootMovieDirector(bank)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+
+    writer = None
+    if preview_mp4:
+        os.makedirs(os.path.dirname(os.path.abspath(preview_mp4)), exist_ok=True)
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(preview_mp4, fourcc, 24.0, (240, 240))
+
     total_bytes = 0
     max_frame_bytes = 0
     with open(out_path, "wb") as f:
         for i in range(frames):
-            bgr = render_story_frame(i, frames, bank)
+            bgr = director.render_frame(i, frames)
             jpg = encode_baseline_jpeg(bgr, quality=quality)
             f.write(jpg)
+            if writer is not None:
+                writer.write(bgr)
             total_bytes += len(jpg)
             if len(jpg) > max_frame_bytes:
                 max_frame_bytes = len(jpg)
+
+    if writer is not None:
+        writer.release()
+
     print(
         f"Generated {out_path}: {frames} frames (240x240 @ 24fps = {frames / 24.0:.2f}s), "
         f"{total_bytes / 1024:.1f} KB (avg {total_bytes / frames / 1024:.1f} KB/frame, max {max_frame_bytes / 1024:.1f} KB)"
     )
+    if preview_mp4:
+        print(f"Exported MP4 preview: {preview_mp4} ({os.path.getsize(preview_mp4) / 1024:.1f} KB)")
 
 
 def convert_video(in_path: str, out_path: str, fps: int = 24, max_sec: float = 4.0, quality: int = 78) -> None:
@@ -704,16 +1268,17 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Generate or convert a 240x240 MJPEG boot movie for AIcam ESP32-P4-EYE")
     ap.add_argument("--input", "-i", help="Optional input video (.mp4/.gif/.avi) to convert instead of generating")
     ap.add_argument("--output", "-o", default="main/boot_movie.mjpeg", help="Output MJPEG file path")
-    ap.add_argument("--frames", type=int, default=112, help="Frame count for generated animation (default 112 @ 24fps)")
+    ap.add_argument("--preview", "-p", default="", help="Optional MP4 preview output path")
+    ap.add_argument("--frames", type=int, default=144, help="Frame count for generated animation (default 144 @ 24fps)")
     ap.add_argument("--fps", type=int, default=24, help="Target FPS when converting input video")
-    ap.add_argument("--max-sec", type=float, default=4.5, help="Max duration in seconds when converting input video")
-    ap.add_argument("--quality", type=int, default=78, help="JPEG quality 1..95 (default 78)")
+    ap.add_argument("--max-sec", type=float, default=5.5, help="Max duration in seconds when converting input video")
+    ap.add_argument("--quality", type=int, default=77, help="JPEG quality 1..95 (default 77)")
     args = ap.parse_args()
 
     if args.input:
         convert_video(args.input, args.output, fps=args.fps, max_sec=args.max_sec, quality=args.quality)
     else:
-        generate_builtin(args.output, frames=args.frames, quality=args.quality)
+        generate_builtin(args.output, frames=args.frames, quality=args.quality, preview_mp4=args.preview)
 
 
 if __name__ == "__main__":

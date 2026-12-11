@@ -8,6 +8,7 @@
 #include "maix_hw.h"
 #include "maix_py.h"
 #include "maix_radar.h"
+#include "maix_sonic.h"
 #include "maix_usb.h"
 #include "maix_vec3d.h"
 #include "maix_wifi.h"
@@ -138,6 +139,7 @@ const char *maix_ui_app_name(maix_app_id_t app)
     case MAIX_APP_PY_APPS:     return "Py Apps";
     case MAIX_APP_PY_LIVE:     return "MaixPy";
     case MAIX_APP_AUDIO:       return "Audio Mic";
+    case MAIX_APP_SONIC:       return "SonicCrypt";
     case MAIX_APP_BLE:         return "Bluetooth";
     case MAIX_APP_NETWORK:     return "Network";
     case MAIX_APP_WEB_INFO:    return "Web/Sys";
@@ -521,6 +523,15 @@ static void on_live_action_click(lv_event_t *e)
         snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "Recording 2s WAV...");
         maix_hw_mic_record_wav(path, 2000);
         snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "Saved mic_clip.wav");
+    } else if (app == MAIX_APP_SONIC) {
+        if (act_indev && act_indev == s_indev_btn) {
+            /* Top side button (GPIO 3): toggle IMAGE 24x24 <-> TEXT mode */
+            maix_sonic_toggle_mode(s_cam_toast, sizeof(s_cam_toast));
+        } else {
+            /* Top wheel click (GPIO 2): Encrypt current TX Camera/Art/Text -> WAV */
+            maix_sonic_encrypt_to_wav(s_cam_toast, sizeof(s_cam_toast));
+        }
+        s_cam_toast_until_us = esp_timer_get_time() + 1400000LL;
     } else if (app == MAIX_APP_PY_LIVE) {
         maix_py_stop();
         maix_ui_set_app(MAIX_APP_LAUNCHER);
@@ -697,6 +708,25 @@ static void on_live_key(lv_event_t *e)
             else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) cm = maix_radar_step_scale(-1);
             snprintf(s_cam_toast, sizeof(s_cam_toast), "Radar Scale: %.1f m", cm / 100.0f);
             s_cam_toast_until_us = esp_timer_get_time() + 1000000LL;
+        }
+    } else if (s_cur_app == MAIX_APP_SONIC) {
+        if (act_indev && act_indev == s_indev_btn) {
+            if (key == LV_KEY_LEFT) {
+                /* Middle side button (GPIO 4): Loopback acoustic test */
+                maix_sonic_trigger_loopback(s_cam_toast, sizeof(s_cam_toast));
+            } else if (key == LV_KEY_RIGHT) {
+                /* Lower side button (GPIO 5): Cycle AES-128 Key */
+                maix_sonic_cycle_key(s_cam_toast, sizeof(s_cam_toast));
+            }
+            s_cam_toast_until_us = esp_timer_get_time() + 1300000LL;
+        } else {
+            int dir = 0;
+            if (key == LV_KEY_RIGHT || key == LV_KEY_UP) dir = +1;
+            else if (key == LV_KEY_LEFT || key == LV_KEY_DOWN) dir = -1;
+            if (dir != 0) {
+                maix_sonic_step_source(dir, s_cam_toast, sizeof(s_cam_toast));
+                s_cam_toast_until_us = esp_timer_get_time() + 1000000LL;
+            }
         }
     }
 }
@@ -901,6 +931,7 @@ static void build_launcher_screen(void)
         {"3D Vector SfM", "2nd-Deriv -> 3D ThreeJS", MAIX_APP_VEC3D,    0x1B4965},
         {"60GHz Radar",   "MR60FDA2 Scope+Cam HUD", MAIX_APP_RADAR,     0x0E5A48},
         {"Py Apps",       "Run MaixPy v4 Scripts",  MAIX_APP_PY_APPS,   0x1E4620},
+        {"SonicCrypt",    "AES Sine Txt+Img Modem", MAIX_APP_SONIC,     0x134E4A},
         {"Audio Mic",     "PDM VU + WAV Recorder",  MAIX_APP_AUDIO,     0x513252},
         {"Bluetooth LE",  "C6 BLE Scan / Pair / LEA", MAIX_APP_BLE,     0x1A365D},
         {"Web IDE / Sys", "Wi-Fi 6 IP / LED / Bat", MAIX_APP_WEB_INFO,  0x243447},
@@ -1236,6 +1267,7 @@ static void apply_screen_switch_locked(maix_app_id_t target)
     s_cur_app = target;
     s_sub_mode = 0;
     maix_radar_set_app_active(target == MAIX_APP_RADAR);
+    maix_sonic_set_app_active(target == MAIX_APP_SONIC);
 
     if (target == MAIX_APP_LAUNCHER) {
         lv_group_set_editing(s_grp, false);
@@ -1926,6 +1958,11 @@ static void vision_worker_task(void *arg)
                              rst.wifi_enabled ? "MR60FDA2 WiFi-API | ENC=View"
                                               : "MR60FDA2 USB-OTG | ENC=View");
                 }
+            }
+        } else if (app == MAIX_APP_SONIC) {
+            maix_sonic_render_frame(s_work_320, s_live_hud_txt, sizeof(s_live_hud_txt));
+            if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
             }
         }
 

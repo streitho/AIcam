@@ -479,7 +479,8 @@ def main():
     ap = argparse.ArgumentParser(description="Flash ESP32-P4 directly from Termux via termux-usb")
     ap.add_argument("--chip", default="esp32p4")
     ap.add_argument("--baud", default="460800")
-    ap.add_argument("--bin", default=None, help="Merged binary to flash at 0x0")
+    ap.add_argument("--bin", default=None, help="Binary to flash")
+    ap.add_argument("--offset", default="0x0", help="Flash offset (e.g. 0x0 for merged, 0x10000 for app-only)")
     ap.add_argument("--probe", action="store_true", help="Only probe chip_id & flash_id")
     ap.add_argument("--monitor", type=float, default=0.0, help="Reset and read serial boot log for N seconds")
     ap.add_argument("--trace", action="store_true", help="Enable esptool packet trace")
@@ -529,7 +530,7 @@ def main():
                 "--flash_mode", "keep",
                 "--flash_freq", "keep",
                 "--flash_size", "keep",
-                "0x0", args.bin,
+                args.offset, args.bin,
             ])
     finally:
         usb_ser.close()

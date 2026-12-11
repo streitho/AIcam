@@ -10,6 +10,7 @@
 #include "maix_hw.h"
 #include "maix_py.h"
 #include "maix_radar.h"
+#include "maix_sonic.h"
 #include "maix_ui.h"
 #include "maix_web.h"
 #include "maix_wifi.h"
@@ -29,6 +30,7 @@ void app_main(void)
     ESP_ERROR_CHECK(maix_py_init());
     ESP_ERROR_CHECK(maix_cam_init());
     ESP_ERROR_CHECK(maix_radar_init());
+    ESP_ERROR_CHECK(maix_sonic_init());
     maix_wifi_start_async();
     maix_comm_start();
 

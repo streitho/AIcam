@@ -12,6 +12,7 @@ idf_component_register(
         "maix_filters.c"
         "maix_vec3d.c"
         "maix_radar.c"
+        "maix_sonic.c"
         "maix_ai.cpp"
         "maix_tflm.cpp"
         "maix_py.c"
