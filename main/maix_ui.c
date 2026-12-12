@@ -91,6 +91,9 @@ static lv_obj_t *s_lbl_net_usb_host_s = NULL;
 static lv_obj_t *s_btn_net_radar_wifi = NULL;
 static lv_obj_t *s_lbl_net_radar_wifi_t = NULL;
 static lv_obj_t *s_lbl_net_radar_wifi_s = NULL;
+static lv_obj_t *s_btn_net_ble = NULL;
+static lv_obj_t *s_lbl_net_ble_t = NULL;
+static lv_obj_t *s_lbl_net_ble_s = NULL;
 static lv_obj_t *s_scr_live = NULL;
 static lv_obj_t *s_img_live = NULL;
 static lv_obj_t *s_lbl_live_hud = NULL;
@@ -197,22 +200,25 @@ static void update_network_btn_ui(void)
     if (!s_btn_network || !s_lbl_network_title || !s_lbl_network_sub) return;
     maix_usb_status_t ust;
     maix_usb_get_status(&ust);
+    maix_ble_status_t bst;
+    maix_ble_get_status(&bst);
     bool ap = maix_wifi_is_ap_enabled();
     bool uhost = ust.usb_host_mode || maix_radar_is_usb_pinned();
     uint32_t sig = ((uint32_t)ap << 0) | ((uint32_t)ust.lan_enabled << 1) |
                    ((uint32_t)ust.usb_attached << 2) | ((uint32_t)ust.drive_exposed << 3) |
-                   ((uint32_t)uhost << 4);
+                   ((uint32_t)uhost << 4) | ((uint32_t)bst.connected << 5);
     if (sig == s_last_sig) return;
     s_last_sig = sig;
 
     lv_label_set_text(s_lbl_network_title, "Network");
     char sub[64];
-    snprintf(sub, sizeof(sub), "AP:%s | USB:%s%s",
+    snprintf(sub, sizeof(sub), "AP:%s | USB:%s%s%s",
              ap ? "ON" : "OFF",
              uhost ? "HOST" : (ust.lan_enabled ? (ust.usb_attached ? "LAN!" : "LAN") : "OFF"),
-             (!uhost && ust.drive_exposed) ? "+DRV" : "");
+             (!uhost && ust.drive_exposed) ? "+DRV" : "",
+             bst.connected ? "+BLE" : "");
     lv_label_set_text(s_lbl_network_sub, sub);
-    uint32_t col = (ap || ust.lan_up || ust.drive_exposed) ? 0x0F5132 : 0x2D2A32;
+    uint32_t col = (ap || ust.lan_up || ust.drive_exposed || bst.connected) ? 0x0F5132 : 0x2D2A32;
     lv_obj_set_style_bg_color(s_btn_network, lv_color_hex(col), 0);
 }
 
@@ -284,6 +290,24 @@ static void refresh_network_screen_ui(void)
         lv_label_set_text(s_lbl_net_radar_wifi_s, wsub);
         lv_obj_set_style_bg_color(s_btn_net_radar_wifi, lv_color_hex(rst.wifi_enabled ? 0x0E5A48 : 0x2D2A32), 0);
     }
+
+    if (s_btn_net_ble && s_lbl_net_ble_t && s_lbl_net_ble_s) {
+        maix_ble_status_t bst;
+        maix_ble_get_status(&bst);
+        if (bst.connected) {
+            lv_label_set_text(s_lbl_net_ble_t, "Bluetooth LE: CONNECTED");
+            lv_label_set_text(s_lbl_net_ble_s, bst.peer_name[0] ? bst.peer_name : bst.peer_addr);
+            lv_obj_set_style_bg_color(s_btn_net_ble, lv_color_hex(0x0F766E), 0);
+        } else if (bst.scanning) {
+            lv_label_set_text(s_lbl_net_ble_t, "Bluetooth LE: SCANNING");
+            lv_label_set_text(s_lbl_net_ble_s, "C6 BLE Scan / Pair / LEA");
+            lv_obj_set_style_bg_color(s_btn_net_ble, lv_color_hex(0x155E75), 0);
+        } else {
+            lv_label_set_text(s_lbl_net_ble_t, "Bluetooth LE");
+            lv_label_set_text(s_lbl_net_ble_s, "C6 BLE Scan / Pair / LEA");
+            lv_obj_set_style_bg_color(s_btn_net_ble, lv_color_hex(0x1A365D), 0);
+        }
+    }
 }
 
 static void on_network_action_click(lv_event_t *e)
@@ -312,6 +336,9 @@ static void on_network_action_click(lv_event_t *e)
             maix_radar_open_wifi(has_lan_host ? rst.wifi_host : MR60_ESPHOME_DEFAULT_AP_IP,
                                  MR60_ESPHOME_API_PORT, join_ap);
         }
+    } else if (act == 5) {
+        maix_ui_set_app(MAIX_APP_BLE);
+        return;
     } else if (act == -1) {
         maix_ui_set_app(MAIX_APP_LAUNCHER);
         return;
@@ -761,7 +788,7 @@ static void on_ble_action_click(lv_event_t *e)
     int act = (int)(intptr_t)lv_event_get_user_data(e);
     if (act == -1) {
         maix_ble_scan_stop();
-        maix_ui_set_app(MAIX_APP_LAUNCHER);
+        maix_ui_set_app(MAIX_APP_NETWORK);
     } else if (act == -2) {
         maix_ble_scan_start(8000);
         s_ble_ui_sig = 0xFFFFFFFF;
@@ -864,7 +891,7 @@ static void populate_ble_screen(void)
     lv_obj_set_width(back, 224);
     style_btn(back, 0x3D2645);
     lv_obj_t *bl = lv_label_create(back);
-    lv_label_set_text(bl, "< Back to Launcher");
+    lv_label_set_text(bl, "< Back to Network");
     lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
     lv_obj_add_event_cb(back, on_ble_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
 
@@ -933,7 +960,6 @@ static void build_launcher_screen(void)
         {"Py Apps",       "Run MaixPy v4 Scripts",  MAIX_APP_PY_APPS,   0x1E4620},
         {"SonicCrypt",    "AES Sine Txt+Img Modem", MAIX_APP_SONIC,     0x134E4A},
         {"Audio Mic",     "PDM VU + WAV Recorder",  MAIX_APP_AUDIO,     0x513252},
-        {"Bluetooth LE",  "C6 BLE Scan / Pair / LEA", MAIX_APP_BLE,     0x1A365D},
         {"Web IDE / Sys", "Wi-Fi 6 IP / LED / Bat", MAIX_APP_WEB_INFO,  0x243447},
     };
 
@@ -987,7 +1013,7 @@ static void build_network_screen(void)
     lv_obj_set_flex_flow(s_scr_network, LV_FLEX_FLOW_COLUMN);
 
     lv_obj_t *hdr = lv_label_create(s_scr_network);
-    lv_label_set_text(hdr, "Network & USB Data");
+    lv_label_set_text(hdr, "Network / BLE / USB");
     lv_obj_set_style_text_color(hdr, lv_color_hex(0x00F5D4), 0);
     lv_obj_set_style_text_font(hdr, &lv_font_montserrat_16, 0);
 
@@ -1066,7 +1092,21 @@ static void build_network_screen(void)
     lv_obj_set_style_text_font(s_lbl_net_radar_wifi_s, &lv_font_montserrat_12, 0);
     lv_obj_add_event_cb(s_btn_net_radar_wifi, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)4);
 
-    /* 5. Back */
+    /* 6. Bluetooth LE (C6 BLE Scan / Pair / LEA) */
+    s_btn_net_ble = lv_button_create(s_scr_network);
+    lv_obj_set_width(s_btn_net_ble, 224);
+    style_btn(s_btn_net_ble, 0x1A365D);
+    lv_obj_set_flex_flow(s_btn_net_ble, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_btn_net_ble, 2, 0);
+    s_lbl_net_ble_t = lv_label_create(s_btn_net_ble);
+    lv_obj_set_style_text_color(s_lbl_net_ble_t, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_lbl_net_ble_t, &lv_font_montserrat_14, 0);
+    s_lbl_net_ble_s = lv_label_create(s_btn_net_ble);
+    lv_obj_set_style_text_color(s_lbl_net_ble_s, lv_color_hex(0xB8C7E0), 0);
+    lv_obj_set_style_text_font(s_lbl_net_ble_s, &lv_font_montserrat_12, 0);
+    lv_obj_add_event_cb(s_btn_net_ble, on_network_action_click, LV_EVENT_CLICKED, (void *)(intptr_t)5);
+
+    /* 7. Back */
     lv_obj_t *back = lv_button_create(s_scr_network);
     lv_obj_set_width(back, 224);
     style_btn(back, 0x3D2645);
@@ -1464,6 +1504,11 @@ static void back_btn_handler(bool long_press)
     }
     if (s_cur_app == MAIX_APP_TINYML_LIVE) {
         maix_ui_set_app(MAIX_APP_TINYML_LIST);
+        return;
+    }
+    if (s_cur_app == MAIX_APP_BLE) {
+        maix_ble_scan_stop();
+        maix_ui_set_app(MAIX_APP_NETWORK);
         return;
     }
     if (s_cur_app != MAIX_APP_LAUNCHER) {
