@@ -949,12 +949,8 @@ static void build_launcher_screen(void)
     static const item_t items[] = {
         {"Camera & Rec",  "Photo / Zoom / MJPEG",   MAIX_APP_CAMERA,    0x1B3A4B},
         {"CV Filters",    "27 Maix2 / K230 Filters",MAIX_APP_FILTERS,   0x3D2645},
-        {"Face AI",       "ESP-DL + 5 Keypoints",   MAIX_APP_FACE_AI,    0x1D4D4F},
-        {"Person AI",     "ESP-DL Pedestrian Det",  MAIX_APP_PERSON_AI,  0x2D3A6E},
         {"TinyML Models", "ESP-DL + TFLite SD/ROM", MAIX_APP_TINYML_LIST,0x264653},
-        {"Find Blobs",    "CIE-LAB Color Tracker",  MAIX_APP_BLOBS,      0x4A2545},
         {"QR Scanner",    "Finder + CommProtocol",  MAIX_APP_QR,        0x3B3355},
-        {"Line / Edge",   "Follower / Sobel / Mot", MAIX_APP_LINE_EDGE, 0x2B4162},
         {"3D Vector SfM", "2nd-Deriv -> 3D ThreeJS", MAIX_APP_VEC3D,    0x1B4965},
         {"60GHz Radar",   "MR60FDA2 Scope+Cam HUD", MAIX_APP_RADAR,     0x0E5A48},
         {"Py Apps",       "Run MaixPy v4 Scripts",  MAIX_APP_PY_APPS,   0x1E4620},
