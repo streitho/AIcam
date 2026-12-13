@@ -543,6 +543,7 @@ static void free_hires_jpeg_bufs(void)
         s_hires_out = NULL;
         s_hires_out_cap = 0;
     }
+    maix_filter_release_hires_scratch();
 }
 
 static void next_media_path(bool is_video, char *out, size_t cap)
@@ -875,10 +876,10 @@ static void init_cubic_lut(void)
 /* Step 2 HQ post-pass: edge-directed residual super-resolution with anti-ringing clamp */
 static void apply_hq_edge_residual_sr(uint16_t *fb, uint16_t w, uint16_t h)
 {
-    if (!fb || w < 3 || h < 3 || w > 640) return;
+    if (!fb || w < 3 || h < 3 || w > 2048) return;
 
-    static uint16_t prev_row[640];
-    static uint16_t curr_row[640];
+    static uint16_t prev_row[2048];
+    static uint16_t curr_row[2048];
     memcpy(prev_row, fb, (size_t)w * sizeof(uint16_t));
     memcpy(curr_row, fb + w, (size_t)w * sizeof(uint16_t));
 
@@ -967,6 +968,7 @@ static void apply_hq_edge_residual_sr(uint16_t *fb, uint16_t w, uint16_t h)
 
         memcpy(prev_row, curr_row, (size_t)w * sizeof(uint16_t));
         memcpy(curr_row, next_row, (size_t)w * sizeof(uint16_t));
+        if (w > 640 && (y & 63) == 63) vTaskDelay(1);
     }
 }
 
@@ -1055,6 +1057,7 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
                 int ob  = clamp_cam((acc_b + 128) >> 8, 0, 31);
                 drow[x] = (uint16_t)((or_ << 11) | (og << 5) | ob);
             }
+            if (dw > 640 && (y & 63) == 63) vTaskDelay(1);
         }
         apply_hq_edge_residual_sr(dst, dw, dh);
         return;
@@ -1107,6 +1110,7 @@ static void crop_scale_rgb565(const uint16_t *src, uint16_t sw, uint16_t sh,
                 prev_r = cr; prev_g = cg; prev_b = cb;
                 drow[x] = (uint16_t)((or_ << 11) | (og << 5) | ob);
             }
+            if (dw > 640 && (y & 63) == 63) vTaskDelay(1);
         }
         return;
     }
@@ -1348,7 +1352,11 @@ static void cam_capture_task(void *arg)
                         } else {
                             crop_scale_rgb565((const uint16_t *)bufs[b.index], sw, sh,
                                               (uint16_t *)s_hires_in, enc_w, enc_h,
-                                              s_st.zoom, MAIX_CAM_SR_NONE, s_st.hflip, s_st.vflip);
+                                              s_st.zoom, s_st.sr_mode, s_st.hflip, s_st.vflip);
+                        }
+                        /* Recalculate active CV filter pipeline freshly at full sensor resolution */
+                        if (maix_filter_active_count() > 0) {
+                            maix_filter_apply_active_pipeline((uint16_t *)s_hires_in, enc_w, enc_h);
                         }
                         jpeg_encode_cfg_t hcfg = {
                             .height = enc_h,
@@ -1805,7 +1813,7 @@ esp_err_t maix_cam_capture_photo(char *out_path, size_t out_path_len)
         s_photo_path_buf[sizeof(s_photo_path_buf) - 1] = '\0';
         s_photo_err = ESP_ERR_TIMEOUT;
         s_photo_req = true;
-        if (xSemaphoreTake(s_photo_done_sem, pdMS_TO_TICKS(2500)) == pdTRUE && s_photo_err == ESP_OK) {
+        if (xSemaphoreTake(s_photo_done_sem, pdMS_TO_TICKS(15000)) == pdTRUE && s_photo_err == ESP_OK) {
             if (out_path && out_path_len > 0) {
                 strncpy(out_path, s_photo_path_buf, out_path_len - 1);
                 out_path[out_path_len - 1] = '\0';

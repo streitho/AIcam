@@ -51,6 +51,7 @@ static bool s_was_exp_eval = false;
 static bool s_was_iso_eval = false;
 static int64_t s_cam_toast_until_us = 0;
 static char s_cam_toast[48] = {0};
+static volatile bool s_cam_photo_req = false;
 
 /* Interactive CV Filters wheel state machine */
 typedef enum {
@@ -683,14 +684,16 @@ static void on_live_key(lv_event_t *e)
                          maix_filter_name(fid), ep->cfg[fid].enabled ? "ON" : "OFF");
                 s_cam_toast_until_us = esp_timer_get_time() + 1100000LL;
             } else if (key == LV_KEY_RIGHT) {
-                /* Lower side button (GPIO 5): snap filtered photo */
-                char path[96] = {0};
-                if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
-                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved filtered photo!");
-                } else {
-                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Snap failed");
+                /* Lower side button (GPIO 5): snap full-res filtered photo asynchronously */
+                if (!s_cam_photo_req) {
+                    maix_cam_status_t cst;
+                    maix_cam_get_status(&cst);
+                    uint16_t pw = (cst.sensor_w >= 16) ? (uint16_t)(cst.sensor_w & ~15u) : MAIX_CAM_W;
+                    uint16_t ph = (cst.sensor_h >= 8)  ? (uint16_t)(cst.sensor_h & ~7u)  : MAIX_CAM_H;
+                    snprintf(s_cam_toast, sizeof(s_cam_toast), "Saving %ux%u...", (unsigned)pw, (unsigned)ph);
+                    s_cam_toast_until_us = esp_timer_get_time() + 12000000LL;
+                    s_cam_photo_req = true;
                 }
-                s_cam_toast_until_us = esp_timer_get_time() + 1300000LL;
             }
         } else {
             int dir = 0;
@@ -1457,17 +1460,15 @@ static void ui_timer_cb(lv_timer_t *t)
         int cnt = s_enc_click_cnt;
         s_enc_click_cnt = 0;
         if (cnt == 1) {
-            char path[96] = {0};
-            if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
+            if (!s_cam_photo_req) {
                 maix_cam_status_t cst;
                 maix_cam_get_status(&cst);
                 uint16_t pw = (cst.sensor_w >= 16) ? (uint16_t)(cst.sensor_w & ~15u) : MAIX_CAM_W;
                 uint16_t ph = (cst.sensor_h >= 8)  ? (uint16_t)(cst.sensor_h & ~7u)  : MAIX_CAM_H;
-                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved %ux%u JPG!", (unsigned)pw, (unsigned)ph);
-            } else {
-                snprintf(s_cam_toast, sizeof(s_cam_toast), "Snap failed");
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saving %ux%u...", (unsigned)pw, (unsigned)ph);
+                s_cam_toast_until_us = esp_timer_get_time() + 12000000LL;
+                s_cam_photo_req = true;
             }
-            s_cam_toast_until_us = esp_timer_get_time() + 1500000LL;
         } else if (cnt == 2) {
             s_cam_wheel_mode = (cam_wheel_mode_t)(((int)s_cam_wheel_mode + 1) % CAM_WHEEL_COUNT);
             char eb[16], ib[16];
@@ -1657,6 +1658,22 @@ static void vision_worker_task(void *arg)
             s_frame_dirty = true;
             vTaskDelay(pdMS_TO_TICKS(35));
             continue;
+        }
+
+        /* Handle async full-res photo snap (with full-res filter recalculation) without blocking LVGL */
+        if (s_cam_photo_req) {
+            s_cam_photo_req = false;
+            char path[96] = {0};
+            if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
+                maix_cam_status_t cst;
+                maix_cam_get_status(&cst);
+                uint16_t pw = (cst.sensor_w >= 16) ? (uint16_t)(cst.sensor_w & ~15u) : MAIX_CAM_W;
+                uint16_t ph = (cst.sensor_h >= 8)  ? (uint16_t)(cst.sensor_h & ~7u)  : MAIX_CAM_H;
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved %ux%u JPG!", (unsigned)pw, (unsigned)ph);
+            } else {
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Snap failed");
+            }
+            s_cam_toast_until_us = esp_timer_get_time() + 1800000LL;
         }
 
         /* Grab live 320x240 camera frame */

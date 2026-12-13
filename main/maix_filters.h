@@ -76,6 +76,7 @@ void maix_filter_format_param(maix_filter_id_t id, int p_idx, float val, char *o
 
 /* Global pipeline lifecycle (with NVS persistence) + staging edit copy */
 void maix_filter_init(void);
+void maix_filter_release_hires_scratch(void);
 void maix_filter_pipeline_set_defaults(maix_filter_pipeline_t *pipe);
 void maix_filter_pipeline_apply(const maix_filter_pipeline_t *pipe, uint16_t *fb, int w, int h);
 void maix_filter_apply_active_pipeline(uint16_t *fb, int w, int h);

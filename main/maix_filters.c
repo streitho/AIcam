@@ -10,11 +10,13 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "nvs.h"
 
 static const char *TAG = "maix_flt";
 
-#define FLT_MAX_PIX   (320 * 240)
+#define FLT_LO_MAX_PIX (320 * 240)
+#define FLT_HI_MAX_PIX (1920 * 1080)
 #define FLT_NVS_NS    "maix_flt"
 #define FLT_NVS_KEY   "pipe_v1"
 #define FLT_NVS_MAGIC 0x4D464C31u /* 'MFL1' */
@@ -26,13 +28,25 @@ typedef struct {
     maix_filter_pipeline_t pipe;
 } flt_nvs_blob_t;
 
+/* Active scratch pointers (point to permanent lo-res or on-demand hi-res PSRAM buffers) */
 static uint16_t *s_tmp1 = NULL;
-static uint16_t *s_tmp2 = NULL;
-static int32_t  *s_warp_lut = NULL;
 static uint8_t  *s_gray1 = NULL;
 static uint8_t  *s_gray2 = NULL;
 
+static uint16_t *s_lo_tmp1 = NULL;
+static uint8_t  *s_lo_gray1 = NULL;
+static uint8_t  *s_lo_gray2 = NULL;
+static int32_t  *s_warp_lut = NULL;
+
+static uint16_t *s_hi_tmp1 = NULL;
+static int       s_hi_tmp1_cap = 0;
+static uint8_t  *s_hi_gray1 = NULL;
+static int       s_hi_gray1_cap = 0;
+static uint8_t  *s_hi_gray2 = NULL;
+static int       s_hi_gray2_cap = 0;
+
 static SemaphoreHandle_t s_pipe_lock = NULL;
+static SemaphoreHandle_t s_exec_lock = NULL;
 static bool s_pipe_inited = false;
 static maix_filter_pipeline_t s_active_pipe;
 static maix_filter_pipeline_t s_edit_pipe;
@@ -49,30 +63,117 @@ static int   s_warp_w = 0, s_warp_h = 0;
 static float s_warp_p1 = 0.0f, s_warp_p2 = 0.0f;
 static bool  s_warp_rev = false;
 
+static inline void flt_maybe_yield(int y, int w, int h)
+{
+    if (w * h > FLT_LO_MAX_PIX && (y & 63) == 63) {
+        vTaskDelay(1);
+    }
+}
+
+static bool ensure_scratch_u16(int n)
+{
+    if (n <= 0 || n > FLT_HI_MAX_PIX) return false;
+    if (n <= FLT_LO_MAX_PIX) {
+        if (!s_lo_tmp1) {
+            s_lo_tmp1 = (uint16_t *)heap_caps_malloc(FLT_LO_MAX_PIX * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        s_tmp1 = s_lo_tmp1;
+        return s_tmp1 != NULL;
+    }
+    if (s_hi_tmp1 && s_hi_tmp1_cap < n) {
+        free(s_hi_tmp1);
+        s_hi_tmp1 = NULL;
+        s_hi_tmp1_cap = 0;
+    }
+    if (!s_hi_tmp1) {
+        s_hi_tmp1 = (uint16_t *)heap_caps_malloc((size_t)n * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_hi_tmp1) s_hi_tmp1_cap = n;
+    }
+    s_tmp1 = s_hi_tmp1;
+    return s_tmp1 != NULL;
+}
+
+static bool ensure_scratch_gray1(int n)
+{
+    if (n <= 0 || n > FLT_HI_MAX_PIX) return false;
+    if (n <= FLT_LO_MAX_PIX) {
+        if (!s_lo_gray1) {
+            s_lo_gray1 = (uint8_t *)heap_caps_malloc(FLT_LO_MAX_PIX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        s_gray1 = s_lo_gray1;
+        return s_gray1 != NULL;
+    }
+    if (s_hi_gray1 && s_hi_gray1_cap < n) {
+        free(s_hi_gray1);
+        s_hi_gray1 = NULL;
+        s_hi_gray1_cap = 0;
+    }
+    if (!s_hi_gray1) {
+        s_hi_gray1 = (uint8_t *)heap_caps_malloc((size_t)n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_hi_gray1) s_hi_gray1_cap = n;
+    }
+    s_gray1 = s_hi_gray1;
+    return s_gray1 != NULL;
+}
+
+static bool ensure_scratch_gray2(int n)
+{
+    if (n <= 0 || n > FLT_HI_MAX_PIX) return false;
+    if (n <= FLT_LO_MAX_PIX) {
+        if (!s_lo_gray2) {
+            s_lo_gray2 = (uint8_t *)heap_caps_malloc(FLT_LO_MAX_PIX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        s_gray2 = s_lo_gray2;
+        return s_gray2 != NULL;
+    }
+    if (s_hi_gray2 && s_hi_gray2_cap < n) {
+        free(s_hi_gray2);
+        s_hi_gray2 = NULL;
+        s_hi_gray2_cap = 0;
+    }
+    if (!s_hi_gray2) {
+        s_hi_gray2 = (uint8_t *)heap_caps_malloc((size_t)n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_hi_gray2) s_hi_gray2_cap = n;
+    }
+    s_gray2 = s_hi_gray2;
+    return s_gray2 != NULL;
+}
+
 static bool ensure_scratch(int n)
 {
-    if (n <= 0 || n > FLT_MAX_PIX) return false;
-    if (!s_tmp1) {
-        s_tmp1 = (uint16_t *)heap_caps_malloc(FLT_MAX_PIX * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    if (!s_tmp2) {
-        s_tmp2 = (uint16_t *)heap_caps_malloc(FLT_MAX_PIX * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    if (!s_gray1) {
-        s_gray1 = (uint8_t *)heap_caps_malloc(FLT_MAX_PIX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    if (!s_gray2) {
-        s_gray2 = (uint8_t *)heap_caps_malloc(FLT_MAX_PIX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    return (s_tmp1 && s_tmp2 && s_gray1 && s_gray2);
+    return ensure_scratch_u16(n);
 }
 
 static bool ensure_warp_lut(void)
 {
     if (!s_warp_lut) {
-        s_warp_lut = (int32_t *)heap_caps_malloc(FLT_MAX_PIX * sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_warp_lut = (int32_t *)heap_caps_malloc(FLT_LO_MAX_PIX * sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     return s_warp_lut != NULL;
+}
+
+void maix_filter_release_hires_scratch(void)
+{
+    if (s_exec_lock) xSemaphoreTake(s_exec_lock, portMAX_DELAY);
+    if (s_hi_tmp1) {
+        if (s_tmp1 == s_hi_tmp1) s_tmp1 = s_lo_tmp1;
+        free(s_hi_tmp1);
+        s_hi_tmp1 = NULL;
+        s_hi_tmp1_cap = 0;
+    }
+    if (s_hi_gray1) {
+        if (s_gray1 == s_hi_gray1) s_gray1 = s_lo_gray1;
+        free(s_hi_gray1);
+        s_hi_gray1 = NULL;
+        s_hi_gray1_cap = 0;
+    }
+    if (s_hi_gray2) {
+        if (s_gray2 == s_hi_gray2) s_gray2 = s_lo_gray2;
+        free(s_hi_gray2);
+        s_hi_gray2 = NULL;
+        s_hi_gray2_cap = 0;
+    }
+    if (s_exec_lock) xSemaphoreGive(s_exec_lock);
 }
 
 static inline int clampi(int v, int lo, int hi)
@@ -423,6 +524,7 @@ void maix_filter_init(void)
 {
     if (s_pipe_inited) return;
     s_pipe_lock = xSemaphoreCreateMutex();
+    s_exec_lock = xSemaphoreCreateMutex();
     maix_filter_pipeline_set_defaults(&s_active_pipe);
     if (load_pipeline_nvs(&s_active_pipe)) {
         int n = 0;
@@ -545,11 +647,11 @@ static inline int xor_boost_ch_p(int c, int n, int max_v, int str_q8, int lim_mu
 
 void maix_flt_xor_params(uint16_t *fb, int w, int h, float strength, int lim_mul)
 {
-    if (!fb || w < 3 || h < 3 || w > 640) return;
+    if (!fb || w < 3 || h < 3 || w > 2048) return;
     int str_q8 = clampi((int)(strength * 256.0f + 0.5f), 32, 640);
     lim_mul = clampi(lim_mul, 1, 6);
-    static uint16_t prev_row[640];
-    static uint16_t curr_row[640];
+    static uint16_t prev_row[2048];
+    static uint16_t curr_row[2048];
     memcpy(prev_row, fb, (size_t)w * sizeof(uint16_t));
     memcpy(curr_row, fb + w, (size_t)w * sizeof(uint16_t));
 
@@ -570,6 +672,7 @@ void maix_flt_xor_params(uint16_t *fb, int w, int h, float strength, int lim_mul
         }
         memcpy(prev_row, curr_row, (size_t)w * sizeof(uint16_t));
         memcpy(curr_row, next_row, (size_t)w * sizeof(uint16_t));
+        flt_maybe_yield(y, w, h);
     }
 }
 
@@ -729,6 +832,7 @@ void maix_flt_median(uint16_t *fb, int w, int h, int size, float percentile)
             sort9_u8(bv);
             out[x] = (uint16_t)((rv[rank] << 11) | (gv[rank] << 5) | bv[rank]);
         }
+        flt_maybe_yield(y, w, h);
     }
 }
 
@@ -769,6 +873,7 @@ void maix_flt_mode_bits(uint16_t *fb, int w, int h, int quant_bits)
             }
             out[x] = n[best_idx];
         }
+        flt_maybe_yield(y, w, h);
     }
 }
 
@@ -817,6 +922,7 @@ void maix_flt_midpoint(uint16_t *fb, int w, int h, int size, float bias)
             int bo = (bmin * wa + bmax * wb + 128) >> 8;
             out[x] = (uint16_t)((ro << 11) | (go << 5) | bo);
         }
+        flt_maybe_yield(y, w, h);
     }
 }
 
@@ -872,6 +978,7 @@ void maix_flt_bilateral(uint16_t *fb, int w, int h, int size, float color_sigma,
             if (sum_w <= 0) sum_w = 1;
             out[x] = pack565_raw(sum_r / sum_w, sum_g / sum_w, sum_b / sum_w);
         }
+        flt_maybe_yield(y, w, h);
     }
 }
 
@@ -1355,7 +1462,7 @@ void maix_flt_binary_lab(uint16_t *fb, int w, int h,
  * ============================================================================ */
 void maix_flt_cartoon_params(uint16_t *fb, int w, int h, int levels, int edge_thr, float smooth_sigma)
 {
-    if (!fb || w < 3 || h < 3 || !ensure_scratch(w * h)) return;
+    if (!fb || w < 3 || h < 3 || !ensure_scratch(w * h) || !ensure_scratch_gray1(w * h)) return;
     int n = w * h;
     for (int i = 0; i < n; i++) s_gray1[i] = (uint8_t)p_luma(fb[i]);
 
@@ -1384,6 +1491,7 @@ void maix_flt_cartoon_params(uint16_t *fb, int w, int h, int levels, int edge_th
                 row[x] = pack565_raw(r, g, b);
             }
         }
+        flt_maybe_yield(y, w, h);
     }
 }
 
@@ -1398,7 +1506,8 @@ void maix_flt_cartoon(uint16_t *fb, int w, int h, int size)
  * ============================================================================ */
 void maix_flt_canny(uint16_t *fb, int w, int h, int low_th, int high_th)
 {
-    if (!fb || w < 5 || h < 5 || !ensure_scratch(w * h)) return;
+    if (!fb || w < 5 || h < 5 || !ensure_scratch(w * h) ||
+        !ensure_scratch_gray1(w * h) || !ensure_scratch_gray2(w * h)) return;
     if (low_th <= 0) low_th = 45;
     if (high_th <= low_th) high_th = low_th * 2 + 20;
 
@@ -1416,6 +1525,7 @@ void maix_flt_canny(uint16_t *fb, int w, int h, int low_th, int high_th)
                     r2[x - 1] + 2 * r2[x] + r2[x + 1];
             o[x] = (uint8_t)(v >> 4);
         }
+        flt_maybe_yield(y, w, h);
     }
 
     memset(s_tmp1, 0, (size_t)n * sizeof(uint16_t));
@@ -1437,6 +1547,7 @@ void maix_flt_canny(uint16_t *fb, int w, int h, int low_th, int high_th)
             else dir = ((gx ^ gy) >= 0) ? 1 : 3;
             s_gray1[y * w + x] = dir;
         }
+        flt_maybe_yield(y, w, h);
     }
 
     memset(s_gray2, 0, (size_t)n);
@@ -1455,6 +1566,7 @@ void maix_flt_canny(uint16_t *fb, int w, int h, int low_th, int high_th)
                 s_gray2[idx] = (m >= (uint16_t)high_th) ? 2 : 1;
             }
         }
+        flt_maybe_yield(y, w, h);
     }
 
     memset(fb, 0, (size_t)n * sizeof(uint16_t));
@@ -1473,6 +1585,7 @@ void maix_flt_canny(uint16_t *fb, int w, int h, int low_th, int high_th)
                 }
             }
         }
+        flt_maybe_yield(y, w, h);
     }
 }
 
@@ -1546,10 +1659,34 @@ static void apply_cached_warp(uint16_t *fb, int w, int h)
 
 void maix_flt_lens_corr(uint16_t *fb, int w, int h, float strength, float zoom)
 {
-    if (!fb || w < 8 || h < 8 || !ensure_scratch(w * h) || !ensure_warp_lut()) return;
+    if (!fb || w < 8 || h < 8 || !ensure_scratch(w * h)) return;
     if (zoom <= 0.1f) zoom = 1.0f;
     if (strength < 0.05f) strength = 0.05f;
 
+    /* Hi-res path: compute mapping directly on the fly (avoids 8MB warp LUT in PSRAM) */
+    if (w * h > FLT_LO_MAX_PIX) {
+        int n = w * h;
+        memcpy(s_tmp1, fb, (size_t)n * sizeof(uint16_t));
+        float hw = 0.5f * (float)w;
+        float hh = 0.5f * (float)h;
+        float corr_r = sqrtf((float)(w * w + h * h)) / strength;
+        for (int y = 0; y < h; y++) {
+            float dy = ((float)y - hh) / zoom;
+            uint16_t *out = fb + (size_t)y * w;
+            for (int x = 0; x < w; x++) {
+                float dx = ((float)x - hw) / zoom;
+                float r = sqrtf(dx * dx + dy * dy) / corr_r;
+                float theta = (r < 1e-5f) ? 1.0f : (atanf(r) / r);
+                int sx = (int)(hw + dx * theta + 0.5f);
+                int sy = (int)(hh + dy * theta + 0.5f);
+                out[x] = (sx >= 0 && sx < w && sy >= 0 && sy < h) ? s_tmp1[(size_t)sy * w + sx] : 0;
+            }
+            flt_maybe_yield(y, w, h);
+        }
+        return;
+    }
+
+    if (!ensure_warp_lut()) return;
     if (s_warp_kind != WARP_LENS || s_warp_w != w || s_warp_h != h ||
         fabsf(s_warp_p1 - strength) > 1e-3f || fabsf(s_warp_p2 - zoom) > 1e-3f) {
         float hw = 0.5f * (float)w;
@@ -1575,7 +1712,42 @@ void maix_flt_lens_corr(uint16_t *fb, int w, int h, float strength, float zoom)
 
 void maix_flt_linpolar(uint16_t *fb, int w, int h, bool reverse)
 {
-    if (!fb || w < 8 || h < 8 || !ensure_scratch(w * h) || !ensure_warp_lut()) return;
+    if (!fb || w < 8 || h < 8 || !ensure_scratch(w * h)) return;
+
+    if (w * h > FLT_LO_MAX_PIX) {
+        int n = w * h;
+        memcpy(s_tmp1, fb, (size_t)n * sizeof(uint16_t));
+        float cx = 0.5f * (float)w;
+        float cy = 0.5f * (float)h;
+        float max_r = 0.5f * (float)(w < h ? w : h);
+        const float two_pi = 6.283185307f;
+        for (int y = 0; y < h; y++) {
+            uint16_t *out = fb + (size_t)y * w;
+            float a_fwd = ((float)y / (float)h) * two_pi;
+            float ca_fwd = cosf(a_fwd), sa_fwd = sinf(a_fwd);
+            for (int x = 0; x < w; x++) {
+                int sx, sy;
+                if (!reverse) {
+                    float r = ((float)x / (float)w) * max_r;
+                    sx = (int)(cx + r * ca_fwd + 0.5f);
+                    sy = (int)(cy + r * sa_fwd + 0.5f);
+                } else {
+                    float dx = (float)x - cx;
+                    float dy = (float)y - cy;
+                    float r = sqrtf(dx * dx + dy * dy);
+                    float a = atan2f(dy, dx);
+                    if (a < 0.0f) a += two_pi;
+                    sx = (int)((r / max_r) * (float)w);
+                    sy = (int)((a / two_pi) * (float)h);
+                }
+                out[x] = (sx >= 0 && sx < w && sy >= 0 && sy < h) ? s_tmp1[(size_t)sy * w + sx] : 0;
+            }
+            flt_maybe_yield(y, w, h);
+        }
+        return;
+    }
+
+    if (!ensure_warp_lut()) return;
     if (s_warp_kind != WARP_LINPOLAR || s_warp_w != w || s_warp_h != h || s_warp_rev != reverse) {
         float cx = 0.5f * (float)w;
         float cy = 0.5f * (float)h;
@@ -1609,7 +1781,43 @@ void maix_flt_linpolar(uint16_t *fb, int w, int h, bool reverse)
 
 void maix_flt_logpolar(uint16_t *fb, int w, int h, bool reverse)
 {
-    if (!fb || w < 8 || h < 8 || !ensure_scratch(w * h) || !ensure_warp_lut()) return;
+    if (!fb || w < 8 || h < 8 || !ensure_scratch(w * h)) return;
+
+    if (w * h > FLT_LO_MAX_PIX) {
+        int n = w * h;
+        memcpy(s_tmp1, fb, (size_t)n * sizeof(uint16_t));
+        float cx = 0.5f * (float)w;
+        float cy = 0.5f * (float)h;
+        float max_r = 0.5f * (float)(w < h ? w : h);
+        float log_max = logf(max_r + 1.0f);
+        const float two_pi = 6.283185307f;
+        for (int y = 0; y < h; y++) {
+            uint16_t *out = fb + (size_t)y * w;
+            float a_fwd = ((float)y / (float)h) * two_pi;
+            float ca_fwd = cosf(a_fwd), sa_fwd = sinf(a_fwd);
+            for (int x = 0; x < w; x++) {
+                int sx, sy;
+                if (!reverse) {
+                    float r = expf(((float)x / (float)w) * log_max) - 1.0f;
+                    sx = (int)(cx + r * ca_fwd + 0.5f);
+                    sy = (int)(cy + r * sa_fwd + 0.5f);
+                } else {
+                    float dx = (float)x - cx;
+                    float dy = (float)y - cy;
+                    float r = sqrtf(dx * dx + dy * dy);
+                    float a = atan2f(dy, dx);
+                    if (a < 0.0f) a += two_pi;
+                    sx = (int)((logf(r + 1.0f) / log_max) * (float)w);
+                    sy = (int)((a / two_pi) * (float)h);
+                }
+                out[x] = (sx >= 0 && sx < w && sy >= 0 && sy < h) ? s_tmp1[(size_t)sy * w + sx] : 0;
+            }
+            flt_maybe_yield(y, w, h);
+        }
+        return;
+    }
+
+    if (!ensure_warp_lut()) return;
     if (s_warp_kind != WARP_LOGPOLAR || s_warp_w != w || s_warp_h != h || s_warp_rev != reverse) {
         float cx = 0.5f * (float)w;
         float cy = 0.5f * (float)h;
@@ -1645,7 +1853,7 @@ void maix_flt_logpolar(uint16_t *fb, int w, int h, bool reverse)
 /* ============================================================================
  * Parameterized Filter & Pipeline Dispatchers
  * ============================================================================ */
-void maix_filter_apply_one_cfg(maix_filter_id_t id, const maix_filter_cfg_t *cfg, uint16_t *fb, int w, int h)
+static void apply_one_cfg_locked(maix_filter_id_t id, const maix_filter_cfg_t *cfg, uint16_t *fb, int w, int h)
 {
     if (!fb || !cfg || id == MAIX_FLT_NONE || (unsigned)id >= MAIX_FLT_COUNT) return;
     const float p0 = cfg->params[0];
@@ -1749,14 +1957,28 @@ void maix_filter_apply_one_cfg(maix_filter_id_t id, const maix_filter_cfg_t *cfg
     }
 }
 
+void maix_filter_apply_one_cfg(maix_filter_id_t id, const maix_filter_cfg_t *cfg, uint16_t *fb, int w, int h)
+{
+    if (!fb || !cfg || id == MAIX_FLT_NONE || (unsigned)id >= MAIX_FLT_COUNT) return;
+    ensure_pipe_init();
+    if (s_exec_lock) xSemaphoreTake(s_exec_lock, portMAX_DELAY);
+    apply_one_cfg_locked(id, cfg, fb, w, h);
+    if (s_exec_lock) xSemaphoreGive(s_exec_lock);
+}
+
 void maix_filter_pipeline_apply(const maix_filter_pipeline_t *pipe, uint16_t *fb, int w, int h)
 {
     if (!pipe || !fb) return;
+    ensure_pipe_init();
+    bool hires = (w * h > FLT_LO_MAX_PIX);
+    if (s_exec_lock) xSemaphoreTake(s_exec_lock, portMAX_DELAY);
     for (int i = 1; i < MAIX_FLT_COUNT; i++) {
         if (pipe->cfg[i].enabled) {
-            maix_filter_apply_one_cfg((maix_filter_id_t)i, &pipe->cfg[i], fb, w, h);
+            apply_one_cfg_locked((maix_filter_id_t)i, &pipe->cfg[i], fb, w, h);
+            if (hires) vTaskDelay(1);
         }
     }
+    if (s_exec_lock) xSemaphoreGive(s_exec_lock);
 }
 
 void maix_filter_apply_active_pipeline(uint16_t *fb, int w, int h)
