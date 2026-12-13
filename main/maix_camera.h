@@ -24,8 +24,12 @@ typedef struct {
     bool initialized;
     bool streaming;
     bool recording;
+    bool saving_movie;          /* true while finalizing/saving recorded movie */
+    uint8_t save_progress;      /* 0..100% progress while saving recorded movie */
     uint16_t sensor_w;
     uint16_t sensor_h;
+    uint16_t rec_w;             /* Active/last movie width (native sensor res) */
+    uint16_t rec_h;             /* Active/last movie height (native sensor res) */
     float fps;
     float zoom;                 /* 1.0 .. 20.0 */
     uint32_t exposure_us;       /* Current exposure time in microseconds */
@@ -43,6 +47,7 @@ typedef struct {
     uint32_t photo_count;
     uint32_t rec_frames;
     char status[64];
+    char save_stage[32];
     char last_file[96];
 } maix_cam_status_t;
 
@@ -93,12 +98,14 @@ bool maix_cam_get_latest_jpeg(uint8_t *dst, size_t dst_cap, size_t *out_len);
 bool maix_cam_encode_jpeg_buf(const uint16_t *rgb565, uint16_t w, uint16_t h,
                               uint8_t quality, uint8_t *dst, size_t dst_cap, size_t *out_len);
 
-/* Save current frame as JPEG photo to SD/SPIFFS */
+/* Save current frame as highest-resolution JPEG photo to SD/SPIFFS */
 esp_err_t maix_cam_capture_photo(char *out_path, size_t out_path_len);
 
-/* Start / stop MJPEG video recording to SD card */
+/* Start / stop highest-resolution AVI (MJPEG) video recording to SD card (with async save progress) */
 esp_err_t maix_cam_record_toggle(char *out_path, size_t out_path_len);
 bool maix_cam_is_recording(void);
+bool maix_cam_is_saving_movie(void);
+uint8_t maix_cam_get_save_progress(char *stage_out, size_t stage_cap);
 
 #ifdef __cplusplus
 }

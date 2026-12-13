@@ -43,6 +43,10 @@ typedef enum {
 static volatile cam_wheel_mode_t s_cam_wheel_mode = CAM_WHEEL_ZOOM;
 static int s_enc_click_cnt = 0;
 static int64_t s_enc_last_click_us = 0;
+static bool s_enc_pressing = false;
+static bool s_enc_long_fired = false;
+static int64_t s_enc_press_start_us = 0;
+static int64_t s_rec_ui_start_us = 0;
 static bool s_was_exp_eval = false;
 static bool s_was_iso_eval = false;
 static int64_t s_cam_toast_until_us = 0;
@@ -444,6 +448,65 @@ static void handle_filter_double_tap(void)
     }
 }
 
+static void trigger_camera_long_press_record(void)
+{
+    if (maix_cam_is_saving_movie()) {
+        snprintf(s_cam_toast, sizeof(s_cam_toast), "Saving movie...");
+        s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
+        return;
+    }
+    bool was_rec = maix_cam_is_recording();
+    char path[96] = {0};
+    if (maix_cam_record_toggle(path, sizeof(path)) == ESP_OK) {
+        if (!was_rec) {
+            s_rec_ui_start_us = esp_timer_get_time();
+            maix_cam_status_t cst;
+            maix_cam_get_status(&cst);
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "REC %ux%u",
+                     (unsigned)cst.rec_w, (unsigned)cst.rec_h);
+            s_cam_toast_until_us = esp_timer_get_time() + 1400000LL;
+        } else {
+            snprintf(s_cam_toast, sizeof(s_cam_toast), "Saving movie...");
+            s_cam_toast_until_us = esp_timer_get_time() + 1400000LL;
+        }
+    } else {
+        snprintf(s_cam_toast, sizeof(s_cam_toast), was_rec ? "Save error" : "Rec failed");
+        s_cam_toast_until_us = esp_timer_get_time() + 1600000LL;
+    }
+}
+
+static void on_live_action_press_state(lv_event_t *e)
+{
+    lv_indev_t *act_indev = lv_indev_active();
+    if (s_cur_app != MAIX_APP_CAMERA) return;
+    if (act_indev && act_indev == s_indev_btn) return;
+
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_enc_pressing = true;
+        s_enc_long_fired = false;
+        s_enc_press_start_us = esp_timer_get_time();
+    } else if (code == LV_EVENT_PRESSING) {
+        if (s_enc_pressing && !s_enc_long_fired &&
+            (esp_timer_get_time() - s_enc_press_start_us) >= 300000LL) {
+            s_enc_long_fired = true;
+            s_enc_click_cnt = 0;
+            trigger_camera_long_press_record();
+        }
+    } else if (code == LV_EVENT_LONG_PRESSED) {
+        if (s_enc_pressing && !s_enc_long_fired) {
+            s_enc_long_fired = true;
+            s_enc_click_cnt = 0;
+            trigger_camera_long_press_record();
+        }
+        /* Keep LVGL encoder editing mode active so wheel rotation still adjusts Zoom/Exp/ISO */
+        if (s_grp) lv_group_set_editing(s_grp, true);
+    } else if (code == LV_EVENT_RELEASED) {
+        s_enc_pressing = false;
+        if (s_grp) lv_group_set_editing(s_grp, true);
+    }
+}
+
 static void on_live_action_click(lv_event_t *e)
 {
     (void)e;
@@ -458,7 +521,12 @@ static void on_live_action_click(lv_event_t *e)
             if (pct == 0) snprintf(s_cam_toast, sizeof(s_cam_toast), "Flash LED: OFF");
             s_cam_toast_until_us = esp_timer_get_time() + 1200000LL;
         } else {
-            /* Top wheel press (GPIO 2): 1x=Snap Photo, 2x=Switch Wheel (Zoom/Exposure/ISO), 3x=Auto Optimize -> Manual */
+            /* Suppress click if this press already triggered the >0.3s movie start/stop */
+            if (s_enc_long_fired) {
+                s_enc_long_fired = false;
+                return;
+            }
+            /* Top wheel short press (<0.3s): 1x=Hi-Res Photo, 2x=Switch Wheel (Zoom/Exp/ISO), 3x=Auto-Opt */
             s_enc_click_cnt++;
             s_enc_last_click_us = esp_timer_get_time();
             if (s_enc_click_cnt >= 3) {
@@ -1142,6 +1210,10 @@ static void build_live_screen(void)
     lv_obj_set_style_text_font(s_lbl_live_hud, &lv_font_montserrat_12, 0);
     lv_obj_center(s_lbl_live_hud);
 
+    lv_obj_add_event_cb(s_btn_live_act, on_live_action_press_state, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_btn_live_act, on_live_action_press_state, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(s_btn_live_act, on_live_action_press_state, LV_EVENT_LONG_PRESSED, NULL);
+    lv_obj_add_event_cb(s_btn_live_act, on_live_action_press_state, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(s_btn_live_act, on_live_action_click, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(s_btn_live_act, on_live_key, LV_EVENT_KEY, NULL);
 }
@@ -1361,18 +1433,37 @@ static void ui_timer_cb(lv_timer_t *t)
     if (s_ui_switch_req) {
         s_ui_switch_req = false;
         s_enc_click_cnt = 0;
+        s_enc_pressing = false;
+        s_enc_long_fired = false;
         apply_screen_switch_locked(s_ui_switch_target);
     }
 
-    /* Resolve single vs double press on top rotary wheel in Camera & Rec (340ms multi-click window) */
-    if (s_cur_app == MAIX_APP_CAMERA && s_enc_click_cnt > 0 &&
-        (esp_timer_get_time() - s_enc_last_click_us) >= 340000LL) {
+    /* Check >0.3s top-wheel hold in Camera & Rec (guaranteed 33ms tick resolution) */
+    if (s_cur_app == MAIX_APP_CAMERA) {
+        if (s_enc_pressing && !s_enc_long_fired &&
+            (esp_timer_get_time() - s_enc_press_start_us) >= 300000LL) {
+            s_enc_long_fired = true;
+            s_enc_click_cnt = 0;
+            trigger_camera_long_press_record();
+        }
+        if (s_grp && !lv_group_get_editing(s_grp)) {
+            lv_group_set_editing(s_grp, true);
+        }
+    }
+
+    /* Resolve single vs double short press on top rotary wheel in Camera & Rec (280ms multi-click window) */
+    if (s_cur_app == MAIX_APP_CAMERA && s_enc_click_cnt > 0 && !s_enc_pressing &&
+        (esp_timer_get_time() - s_enc_last_click_us) >= 280000LL) {
         int cnt = s_enc_click_cnt;
         s_enc_click_cnt = 0;
         if (cnt == 1) {
             char path[96] = {0};
             if (maix_cam_capture_photo(path, sizeof(path)) == ESP_OK) {
-                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved photo!");
+                maix_cam_status_t cst;
+                maix_cam_get_status(&cst);
+                uint16_t pw = (cst.sensor_w >= 16) ? (uint16_t)(cst.sensor_w & ~15u) : MAIX_CAM_W;
+                uint16_t ph = (cst.sensor_h >= 8)  ? (uint16_t)(cst.sensor_h & ~7u)  : MAIX_CAM_H;
+                snprintf(s_cam_toast, sizeof(s_cam_toast), "Saved %ux%u JPG!", (unsigned)pw, (unsigned)ph);
             } else {
                 snprintf(s_cam_toast, sizeof(s_cam_toast), "Snap failed");
             }
@@ -1507,6 +1598,10 @@ static void back_btn_handler(bool long_press)
         maix_ui_set_app(MAIX_APP_NETWORK);
         return;
     }
+    if (s_cur_app == MAIX_APP_CAMERA && maix_cam_is_recording()) {
+        maix_cam_record_toggle(NULL, 0);
+        return;
+    }
     if (s_cur_app != MAIX_APP_LAUNCHER) {
         maix_py_stop();
         maix_ui_set_app(MAIX_APP_LAUNCHER);
@@ -1580,49 +1675,88 @@ static void vision_worker_task(void *arg)
         t_last = now;
 
         if (app == MAIX_APP_CAMERA) {
-            if (maix_cam_is_recording()) {
-                maix_draw_circle(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 56, 18, 6, MAIX_COL_RED, -1);
-                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 68, 14, "REC", MAIX_COL_RED, 1);
-            }
-            if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
-                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
+            if (maix_cam_is_saving_movie()) {
+                char stage[32] = {0};
+                uint8_t pct = maix_cam_get_save_progress(stage, sizeof(stage));
+                maix_cam_status_t cst;
+                maix_cam_get_status(&cst);
+
+                /* Centered Saving Movie progress bar card inside visible 240x240 LCD crop (x=40..280) */
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 52, 76, 216, 86, MAIX_RGB565(10, 16, 30));
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 52, 76, 216, 86, MAIX_COL_CYAN, 2);
+                char hdr[36];
+                snprintf(hdr, sizeof(hdr), "SAVING MOVIE %ux%u", (unsigned)cst.rec_w, (unsigned)cst.rec_h);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 62, 86, hdr, MAIX_COL_CYAN, 1);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 62, 102,
+                                 stage[0] ? stage : "Finalizing...", MAIX_COL_WHITE, 1);
+
+                /* Progress bar track + fill */
+                int bx = 62, by = 118, bw = 196, bh = 16;
+                maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, bx, by, bw, bh, MAIX_RGB565(28, 36, 54));
+                maix_draw_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, bx, by, bw, bh, MAIX_COL_WHITE, 1);
+                int fill_w = ((bw - 4) * (int)(pct > 100 ? 100 : pct)) / 100;
+                if (fill_w > 0) {
+                    maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, bx + 2, by + 2, fill_w, bh - 4,
+                                          pct >= 100 ? MAIX_COL_GREEN : MAIX_COL_CYAN);
+                }
+                char ptxt[32];
+                snprintf(ptxt, sizeof(ptxt), "%u%% (%lu frames)", (unsigned)pct, (unsigned long)cst.rec_frames);
+                maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 62, 142, ptxt, MAIX_COL_YELLOW, 1);
+                snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "Saving movie... %u%%", (unsigned)pct);
             } else {
-                int lpct = maix_hw_get_led_pct();
-                float z = maix_cam_get_zoom();
-                char zbuf[12], ebuf[16], ibuf[12], fbuf[12];
-                snprintf(zbuf, sizeof(zbuf), z >= 10.0f ? "%.1fx" : "%.2fx", z);
-                if (maix_cam_is_exposure_evaluating()) {
-                    snprintf(ebuf, sizeof(ebuf), "EVAL");
-                } else {
-                    maix_cam_format_exposure(maix_cam_get_exposure_us(), ebuf, sizeof(ebuf));
+                if (maix_cam_is_recording()) {
+                    maix_cam_status_t cst;
+                    maix_cam_get_status(&cst);
+                    int sec = (int)((esp_timer_get_time() - s_rec_ui_start_us) / 1000000LL);
+                    if (sec < 0) sec = 0;
+                    maix_draw_filled_rect(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 46, 6, 176, 18, MAIX_RGB565(18, 8, 12));
+                    maix_draw_circle(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 56, 15, 5,
+                                     ((sec & 1) == 0) ? MAIX_COL_RED : MAIX_COL_ORANGE, -1);
+                    char rtxt[32];
+                    snprintf(rtxt, sizeof(rtxt), "REC %ux%u %02d:%02d",
+                             (unsigned)cst.rec_w, (unsigned)cst.rec_h, sec / 60, sec % 60);
+                    maix_draw_string(s_work_320, MAIX_CAM_W, MAIX_CAM_H, 66, 11, rtxt, MAIX_COL_RED, 1);
                 }
-                if (maix_cam_is_iso_evaluating()) {
-                    snprintf(ibuf, sizeof(ibuf), "I:EV");
-                } else if (maix_cam_is_iso_manual()) {
-                    snprintf(ibuf, sizeof(ibuf), "I:%u", (unsigned)maix_cam_get_iso());
+                if (s_cam_toast[0] && esp_timer_get_time() < s_cam_toast_until_us) {
+                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt), "%s", s_cam_toast);
                 } else {
-                    snprintf(ibuf, sizeof(ibuf), "I:A");
-                }
-                int fcnt = maix_filter_active_count();
-                if (fcnt == 1) {
-                    snprintf(fbuf, sizeof(fbuf), "%s ", maix_filter_short_name(maix_filter_first_active()));
-                } else if (fcnt > 1) {
-                    snprintf(fbuf, sizeof(fbuf), "F:%d ", fcnt);
-                } else {
-                    fbuf[0] = '\0';
-                }
-                if (s_cam_wheel_mode == CAM_WHEEL_EXP) {
-                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
-                             "%s [%s] %s %sL:%d%%",
-                             zbuf, ebuf, ibuf, fbuf, lpct);
-                } else if (s_cam_wheel_mode == CAM_WHEEL_ISO) {
-                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
-                             "%s %s [%s] %sL:%d%%",
-                             zbuf, ebuf, ibuf, fbuf, lpct);
-                } else {
-                    snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
-                             "[%s] %s %s %sL:%d%%",
-                             zbuf, ebuf, ibuf, fbuf, lpct);
+                    int lpct = maix_hw_get_led_pct();
+                    float z = maix_cam_get_zoom();
+                    char zbuf[12], ebuf[16], ibuf[12], fbuf[12];
+                    snprintf(zbuf, sizeof(zbuf), z >= 10.0f ? "%.1fx" : "%.2fx", z);
+                    if (maix_cam_is_exposure_evaluating()) {
+                        snprintf(ebuf, sizeof(ebuf), "EVAL");
+                    } else {
+                        maix_cam_format_exposure(maix_cam_get_exposure_us(), ebuf, sizeof(ebuf));
+                    }
+                    if (maix_cam_is_iso_evaluating()) {
+                        snprintf(ibuf, sizeof(ibuf), "I:EV");
+                    } else if (maix_cam_is_iso_manual()) {
+                        snprintf(ibuf, sizeof(ibuf), "I:%u", (unsigned)maix_cam_get_iso());
+                    } else {
+                        snprintf(ibuf, sizeof(ibuf), "I:A");
+                    }
+                    int fcnt = maix_filter_active_count();
+                    if (fcnt == 1) {
+                        snprintf(fbuf, sizeof(fbuf), "%s ", maix_filter_short_name(maix_filter_first_active()));
+                    } else if (fcnt > 1) {
+                        snprintf(fbuf, sizeof(fbuf), "F:%d ", fcnt);
+                    } else {
+                        fbuf[0] = '\0';
+                    }
+                    if (s_cam_wheel_mode == CAM_WHEEL_EXP) {
+                        snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                                 "%s [%s] %s %sL:%d%%",
+                                 zbuf, ebuf, ibuf, fbuf, lpct);
+                    } else if (s_cam_wheel_mode == CAM_WHEEL_ISO) {
+                        snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                                 "%s %s [%s] %sL:%d%%",
+                                 zbuf, ebuf, ibuf, fbuf, lpct);
+                    } else {
+                        snprintf(s_live_hud_txt, sizeof(s_live_hud_txt),
+                                 "[%s] %s %s %sL:%d%%",
+                                 zbuf, ebuf, ibuf, fbuf, lpct);
+                    }
                 }
             }
         } else if (app == MAIX_APP_FILTERS) {

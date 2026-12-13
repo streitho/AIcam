@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "bsp/esp32_p4_eye.h"
@@ -18,6 +19,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "linux/videodev2.h"
@@ -29,8 +31,16 @@
 
 static const char *TAG = "maix_cam";
 
-#define CAM_MMAP_BUFS       2
-#define CAM_JPEG_MAX_BYTES  (192 * 1024)
+#define CAM_MMAP_BUFS          2
+#define CAM_JPEG_MAX_BYTES     (192 * 1024)
+#define CAM_HIRES_JPG_MAX      (512 * 1024)
+#define CAM_REC_QUEUE_LEN      10
+#define CAM_AVI_HDR_SIZE       224
+
+typedef struct {
+    uint8_t *data;
+    uint32_t len;
+} rec_pkt_t;
 
 static maix_cam_status_t s_st = {
     .zoom = 1.0f,
@@ -41,6 +51,8 @@ static maix_cam_status_t s_st = {
 static SemaphoreHandle_t s_frame_lock = NULL;
 static SemaphoreHandle_t s_jpg_lock = NULL;
 static SemaphoreHandle_t s_i2c_lock = NULL;
+static SemaphoreHandle_t s_rec_lock = NULL;
+static SemaphoreHandle_t s_photo_done_sem = NULL;
 static i2c_master_dev_handle_t s_ov_i2c = NULL;
 static volatile bool s_exp_apply_req = false;
 static volatile bool s_exp_auto_eval_req = false;
@@ -61,7 +73,25 @@ static uint8_t *s_latest_jpg = NULL;
 static size_t s_latest_jpg_len = 0;
 static int64_t s_last_jpg_us = 0;
 
+/* On-demand full native sensor resolution HW-JPEG buffers (freed when idle) */
+static uint8_t *s_hires_in = NULL;
+static size_t s_hires_in_cap = 0;
+static uint8_t *s_hires_out = NULL;
+static size_t s_hires_out_cap = 0;
+
+/* Synchronous full-res photo capture request handled inside cam_capture_task */
+static volatile bool s_photo_req = false;
+static esp_err_t s_photo_err = ESP_FAIL;
+static char s_photo_path_buf[96] = {0};
+
+/* Async full-res MJPEG-AVI recorder state */
 static FILE *s_rec_file = NULL;
+static QueueHandle_t s_rec_queue = NULL;
+static TaskHandle_t s_rec_task = NULL;
+static char s_rec_path[96] = {0};
+static int64_t s_rec_start_us = 0;
+static uint16_t s_rec_enc_w = 0;
+static uint16_t s_rec_enc_h = 0;
 static uint32_t s_photo_idx = 0;
 static uint32_t s_vid_idx = 0;
 
@@ -480,6 +510,338 @@ static esp_err_t init_hw_jpeg(void)
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+static bool ensure_hires_jpeg_bufs(uint16_t w, uint16_t h)
+{
+    size_t need_in = (size_t)w * (size_t)h * 2;
+    if (s_hires_in && s_hires_in_cap < need_in) {
+        free(s_hires_in);
+        s_hires_in = NULL;
+        s_hires_in_cap = 0;
+    }
+    if (!s_hires_in) {
+        jpeg_encode_memory_alloc_cfg_t in_cfg = {.buffer_direction = JPEG_ENC_ALLOC_INPUT_BUFFER};
+        s_hires_in = (uint8_t *)jpeg_alloc_encoder_mem(need_in, &in_cfg, &s_hires_in_cap);
+    }
+    if (!s_hires_out) {
+        jpeg_encode_memory_alloc_cfg_t out_cfg = {.buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER};
+        s_hires_out = (uint8_t *)jpeg_alloc_encoder_mem(CAM_HIRES_JPG_MAX, &out_cfg, &s_hires_out_cap);
+    }
+    return (s_hires_in != NULL && s_hires_out != NULL && s_hires_in_cap >= need_in);
+}
+
+static void free_hires_jpeg_bufs(void)
+{
+    if (s_hires_in) {
+        free(s_hires_in);
+        s_hires_in = NULL;
+        s_hires_in_cap = 0;
+    }
+    if (s_hires_out) {
+        free(s_hires_out);
+        s_hires_out = NULL;
+        s_hires_out_cap = 0;
+    }
+}
+
+static void next_media_path(bool is_video, char *out, size_t cap)
+{
+    struct stat st;
+    const char *dir = maix_hw_sd_mounted()
+                          ? (is_video ? MAIX_SD_ROOT "/recordings" : MAIX_SD_ROOT "/captures")
+                          : MAIX_SPIFFS_ROOT;
+    uint32_t *idx = is_video ? &s_vid_idx : &s_photo_idx;
+    for (int tries = 0; tries < 9999; tries++) {
+        (*idx)++;
+        if (is_video) {
+            snprintf(out, cap, "%s/vid_%04lu.avi", dir, (unsigned long)(*idx));
+        } else {
+            snprintf(out, cap, "%s/img_%04lu.jpg", dir, (unsigned long)(*idx));
+        }
+        if (stat(out, &st) != 0) break;
+    }
+}
+
+static void put_u16_le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static void build_avi_header(uint8_t hdr[CAM_AVI_HDR_SIZE], uint16_t w, uint16_t h,
+                             uint32_t total_frames, uint32_t us_per_frame,
+                             uint32_t max_frame_bytes, uint32_t movi_payload_bytes)
+{
+    memset(hdr, 0, CAM_AVI_HDR_SIZE);
+    if (us_per_frame < 10000) us_per_frame = 33333;
+    if (us_per_frame > 1000000) us_per_frame = 1000000;
+    uint32_t fps_milli = (uint32_t)(1000000000ULL / us_per_frame);
+    if (fps_milli < 1000) fps_milli = 1000;
+    uint32_t idx1_bytes = total_frames * 16;
+    uint32_t movi_size = 4 + movi_payload_bytes;
+    uint32_t riff_size = (CAM_AVI_HDR_SIZE - 8) + movi_payload_bytes + 8 + idx1_bytes;
+    uint32_t max_bps = (uint32_t)(((uint64_t)(max_frame_bytes ? max_frame_bytes : 200000) * fps_milli) / 1000ULL);
+
+    /* RIFF AVI */
+    memcpy(hdr + 0, "RIFF", 4);
+    put_u32_le(hdr + 4, riff_size);
+    memcpy(hdr + 8, "AVI ", 4);
+
+    /* LIST hdrl (size = 192) */
+    memcpy(hdr + 12, "LIST", 4);
+    put_u32_le(hdr + 16, 192);
+    memcpy(hdr + 20, "hdrl", 4);
+
+    /* avih (56 bytes at offset 32..87) */
+    memcpy(hdr + 24, "avih", 4);
+    put_u32_le(hdr + 28, 56);
+    put_u32_le(hdr + 32, us_per_frame);      /* dwMicroSecPerFrame */
+    put_u32_le(hdr + 36, max_bps);           /* dwMaxBytesPerSec */
+    put_u32_le(hdr + 40, 0);                 /* dwPaddingGranularity */
+    put_u32_le(hdr + 44, 0x00000010);        /* dwFlags: AVIF_HASINDEX */
+    put_u32_le(hdr + 48, total_frames);      /* dwTotalFrames */
+    put_u32_le(hdr + 52, 0);                 /* dwInitialFrames */
+    put_u32_le(hdr + 56, 1);                 /* dwStreams */
+    put_u32_le(hdr + 60, max_frame_bytes ? max_frame_bytes : 262144); /* dwSuggestedBufferSize */
+    put_u32_le(hdr + 64, w);                 /* dwWidth */
+    put_u32_le(hdr + 68, h);                 /* dwHeight */
+
+    /* LIST strl (size = 116 at offset 88..211) */
+    memcpy(hdr + 88, "LIST", 4);
+    put_u32_le(hdr + 92, 116);
+    memcpy(hdr + 96, "strl", 4);
+
+    /* strh (56 bytes at offset 108..163) */
+    memcpy(hdr + 100, "strh", 4);
+    put_u32_le(hdr + 104, 56);
+    memcpy(hdr + 108, "vids", 4);            /* fccType */
+    memcpy(hdr + 112, "MJPG", 4);            /* fccHandler */
+    put_u32_le(hdr + 128, 1000);             /* dwScale */
+    put_u32_le(hdr + 132, fps_milli);        /* dwRate */
+    put_u32_le(hdr + 140, total_frames);     /* dwLength */
+    put_u32_le(hdr + 144, max_frame_bytes ? max_frame_bytes : 262144); /* dwSuggestedBufferSize */
+    put_u32_le(hdr + 148, 0xFFFFFFFF);       /* dwQuality (default) */
+    put_u16_le(hdr + 160, w);                /* rcFrame.right */
+    put_u16_le(hdr + 162, h);                /* rcFrame.bottom */
+
+    /* strf BITMAPINFOHEADER (40 bytes at offset 172..211) */
+    memcpy(hdr + 164, "strf", 4);
+    put_u32_le(hdr + 168, 40);
+    put_u32_le(hdr + 172, 40);               /* biSize */
+    put_u32_le(hdr + 176, w);                /* biWidth */
+    put_u32_le(hdr + 180, h);                /* biHeight */
+    put_u16_le(hdr + 184, 1);                /* biPlanes */
+    put_u16_le(hdr + 186, 24);               /* biBitCount */
+    memcpy(hdr + 188, "MJPG", 4);            /* biCompression */
+    put_u32_le(hdr + 192, (uint32_t)w * (uint32_t)h * 3); /* biSizeImage */
+
+    /* LIST movi (offset 212..223) */
+    memcpy(hdr + 212, "LIST", 4);
+    put_u32_le(hdr + 216, movi_size);
+    memcpy(hdr + 220, "movi", 4);
+}
+
+static void rec_writer_task(void *arg)
+{
+    (void)arg;
+    uint32_t *frame_sizes = NULL;
+    uint32_t cap_frames = 0;
+    uint32_t num_frames = 0;
+    uint32_t movi_bytes = 0;
+    uint32_t max_frame_bytes = 0;
+    bool write_err = false;
+
+    /* 1. Drain frames while recording; stop sentinel has pkt.data == NULL */
+    bool stopping = false;
+    uint32_t flush_total = 0;
+    uint32_t flush_done = 0;
+
+    while (1) {
+        rec_pkt_t pkt = {0};
+        if (xQueueReceive(s_rec_queue, &pkt, pdMS_TO_TICKS(100)) != pdTRUE) {
+            if (!s_st.recording && !stopping) {
+                /* Safety: if stop was requested and queue is empty */
+                stopping = true;
+                break;
+            }
+            continue;
+        }
+        if (pkt.data == NULL) {
+            /* Stop sentinel received; flush any remaining items already queued */
+            stopping = true;
+            flush_total = (uint32_t)uxQueueMessagesWaiting(s_rec_queue);
+            if (flush_total == 0) break;
+            continue;
+        }
+
+        if (!write_err && s_rec_file) {
+            if (num_frames >= cap_frames) {
+                uint32_t new_cap = cap_frames ? (cap_frames * 2) : 512;
+                uint32_t *nf = (uint32_t *)heap_caps_realloc(frame_sizes, (size_t)new_cap * sizeof(uint32_t),
+                                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (nf) {
+                    frame_sizes = nf;
+                    cap_frames = new_cap;
+                }
+            }
+            uint8_t chdr[8];
+            memcpy(chdr, "00dc", 4);
+            put_u32_le(chdr + 4, pkt.len);
+            bool pad = (pkt.len & 1u) != 0;
+            uint8_t zero = 0;
+            if (fwrite(chdr, 1, 8, s_rec_file) != 8 ||
+                fwrite(pkt.data, 1, pkt.len, s_rec_file) != pkt.len ||
+                (pad && fwrite(&zero, 1, 1, s_rec_file) != 1)) {
+                write_err = true;
+                ESP_LOGE(TAG, "Movie SD write failed at frame %lu", (unsigned long)num_frames);
+            } else {
+                if (num_frames < cap_frames) frame_sizes[num_frames] = pkt.len;
+                num_frames++;
+                s_st.rec_frames = num_frames;
+                movi_bytes += 8 + pkt.len + (pad ? 1 : 0);
+                if (pkt.len > max_frame_bytes) max_frame_bytes = pkt.len;
+            }
+        }
+        free(pkt.data);
+
+        if (stopping) {
+            flush_done++;
+            if (flush_total > 0) {
+                uint32_t pct = 5 + (flush_done * 50) / flush_total;
+                if (pct > 55) pct = 55;
+                s_st.save_progress = (uint8_t)pct;
+            }
+            if (uxQueueMessagesWaiting(s_rec_queue) == 0) break;
+        }
+    }
+
+    /* Drain any leftover packets safely */
+    rec_pkt_t leftover;
+    while (xQueueReceive(s_rec_queue, &leftover, 0) == pdTRUE) {
+        if (leftover.data) free(leftover.data);
+    }
+
+    /* 2. Finalize AVI with smooth progress updates */
+    s_st.saving_movie = true;
+    if (s_st.save_progress < 35) {
+        snprintf(s_st.save_stage, sizeof(s_st.save_stage), "Flushing frames...");
+        s_st.save_progress = 35;
+        vTaskDelay(pdMS_TO_TICKS(80));
+    }
+
+    if (s_rec_file && !write_err && num_frames > 0) {
+        /* Phase 2 (55% -> 85%): Write idx1 seek index */
+        snprintf(s_st.save_stage, sizeof(s_st.save_stage), "Writing index...");
+        s_st.save_progress = 55;
+        vTaskDelay(pdMS_TO_TICKS(60));
+
+        uint8_t idx_hdr[8];
+        memcpy(idx_hdr, "idx1", 4);
+        put_u32_le(idx_hdr + 4, num_frames * 16);
+        if (fwrite(idx_hdr, 1, 8, s_rec_file) != 8) write_err = true;
+
+        uint8_t batch[16 * 16];
+        uint32_t offset = 4; /* Relative to 'movi' fourcc */
+        uint32_t idx_count = (num_frames < cap_frames) ? num_frames : cap_frames;
+        for (uint32_t i = 0; i < idx_count && !write_err; ) {
+            uint32_t n = idx_count - i;
+            if (n > 16) n = 16;
+            for (uint32_t j = 0; j < n; j++) {
+                uint32_t sz = frame_sizes[i + j];
+                uint8_t *e = batch + j * 16;
+                memcpy(e + 0, "00dc", 4);
+                put_u32_le(e + 4, 0x00000010); /* AVIIF_KEYFRAME */
+                put_u32_le(e + 8, offset);
+                put_u32_le(e + 12, sz);
+                offset += 8 + sz + (sz & 1u);
+            }
+            if (fwrite(batch, 1, n * 16, s_rec_file) != n * 16) {
+                write_err = true;
+                break;
+            }
+            i += n;
+            s_st.save_progress = (uint8_t)(55 + (i * 30) / (idx_count ? idx_count : 1));
+        }
+
+        /* Phase 3 (85% -> 94%): Patch finalized RIFF/AVI header with actual FPS & sizes */
+        if (!write_err) {
+            snprintf(s_st.save_stage, sizeof(s_st.save_stage), "Finalizing AVI...");
+            s_st.save_progress = 85;
+            vTaskDelay(pdMS_TO_TICKS(60));
+
+            int64_t elapsed_us = esp_timer_get_time() - s_rec_start_us;
+            uint32_t us_per_frame = (elapsed_us > 100000 && num_frames > 0)
+                                        ? (uint32_t)(elapsed_us / num_frames)
+                                        : 66667;
+            uint8_t hdr[CAM_AVI_HDR_SIZE];
+            build_avi_header(hdr, s_rec_enc_w, s_rec_enc_h, num_frames, us_per_frame, max_frame_bytes, movi_bytes);
+            if (fseek(s_rec_file, 0, SEEK_SET) != 0 || fwrite(hdr, 1, CAM_AVI_HDR_SIZE, s_rec_file) != CAM_AVI_HDR_SIZE) {
+                write_err = true;
+            }
+        }
+
+        /* Phase 4 (94% -> 100%): Flush & fsync to SD card */
+        snprintf(s_st.save_stage, sizeof(s_st.save_stage), "Syncing SD...");
+        s_st.save_progress = 94;
+        fflush(s_rec_file);
+        fsync(fileno(s_rec_file));
+        fclose(s_rec_file);
+        s_rec_file = NULL;
+    } else {
+        if (s_rec_file) {
+            fclose(s_rec_file);
+            s_rec_file = NULL;
+        }
+        if (num_frames == 0 || write_err) {
+            remove(s_rec_path);
+        }
+    }
+
+    if (frame_sizes) free(frame_sizes);
+
+    if (xSemaphoreTake(s_jpg_lock, pdMS_TO_TICKS(500)) == pdTRUE) {
+        if (!s_st.recording && !s_photo_req) {
+            free_hires_jpeg_bufs();
+        }
+        xSemaphoreGive(s_jpg_lock);
+    }
+
+    if (write_err || num_frames == 0) {
+        snprintf(s_st.save_stage, sizeof(s_st.save_stage), num_frames == 0 ? "No frames!" : "Save failed!");
+        s_st.save_progress = 100;
+        ESP_LOGW(TAG, "Movie save ended with error/0 frames (%s)", s_rec_path);
+    } else {
+        snprintf(s_st.save_stage, sizeof(s_st.save_stage), "Saved %ux%u!", (unsigned)s_rec_enc_w, (unsigned)s_rec_enc_h);
+        s_st.save_progress = 100;
+        ESP_LOGI(TAG, "Saved movie %s (%ux%u, %lu frames, %lu KB)",
+                 s_rec_path, (unsigned)s_rec_enc_w, (unsigned)s_rec_enc_h,
+                 (unsigned long)num_frames, (unsigned long)((movi_bytes + CAM_AVI_HDR_SIZE) / 1024));
+    }
+
+    /* Hold 100% progress bar briefly so the user clearly sees completion */
+    vTaskDelay(pdMS_TO_TICKS(650));
+
+    xSemaphoreTake(s_rec_lock, portMAX_DELAY);
+    if (s_rec_queue) {
+        vQueueDelete(s_rec_queue);
+        s_rec_queue = NULL;
+    }
+    s_rec_task = NULL;
+    s_st.saving_movie = false;
+    s_st.save_progress = 0;
+    s_st.save_stage[0] = '\0';
+    xSemaphoreGive(s_rec_lock);
+
+    vTaskDelete(NULL);
 }
 
 static inline int clamp_cam(int v, int lo, int hi)
@@ -971,6 +1333,82 @@ static void cam_capture_task(void *arg)
                 }
             }
             xSemaphoreGive(s_frame_lock);
+
+            /* Full native sensor resolution HW-JPEG path for hi-res photos & hi-res AVI filming */
+            if ((s_photo_req || s_st.recording) && s_jpg_enc && s_jpg_lock) {
+                uint16_t enc_w = (uint16_t)(sw & ~15u);
+                uint16_t enc_h = (uint16_t)(sh & ~7u);
+                if (enc_w >= 16 && enc_h >= 8 && xSemaphoreTake(s_jpg_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    bool want_photo = s_photo_req;
+                    bool want_rec = s_st.recording && (s_rec_queue != NULL);
+                    if ((want_photo || want_rec) && ensure_hires_jpeg_bufs(enc_w, enc_h)) {
+                        size_t in_bytes = (size_t)enc_w * (size_t)enc_h * 2;
+                        if (s_st.zoom <= 1.01f && !s_st.hflip && !s_st.vflip && enc_w == sw && enc_h == sh) {
+                            memcpy(s_hires_in, bufs[b.index], in_bytes);
+                        } else {
+                            crop_scale_rgb565((const uint16_t *)bufs[b.index], sw, sh,
+                                              (uint16_t *)s_hires_in, enc_w, enc_h,
+                                              s_st.zoom, MAIX_CAM_SR_NONE, s_st.hflip, s_st.vflip);
+                        }
+                        jpeg_encode_cfg_t hcfg = {
+                            .height = enc_h,
+                            .width = enc_w,
+                            .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+                            .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
+                            .image_quality = want_photo ? 88 : 78,
+                        };
+                        uint32_t out_len = 0;
+                        esp_err_t jerr = jpeg_encoder_process(s_jpg_enc, &hcfg, s_hires_in, in_bytes,
+                                                              s_hires_out, (uint32_t)s_hires_out_cap, &out_len);
+                        if (jerr == ESP_OK && out_len > 0) {
+                            if (want_photo) {
+                                esp_err_t perr = ESP_FAIL;
+                                FILE *pf = fopen(s_photo_path_buf, "wb");
+                                if (pf) {
+                                    size_t wr = fwrite(s_hires_out, 1, out_len, pf);
+                                    fflush(pf);
+                                    fclose(pf);
+                                    if (wr == out_len) {
+                                        s_st.photo_count++;
+                                        strncpy(s_st.last_file, s_photo_path_buf, sizeof(s_st.last_file) - 1);
+                                        perr = ESP_OK;
+                                        ESP_LOGI(TAG, "Saved hi-res photo %s (%ux%u, %lu bytes)",
+                                                 s_photo_path_buf, (unsigned)enc_w, (unsigned)enc_h, (unsigned long)out_len);
+                                    }
+                                }
+                                s_photo_err = perr;
+                                s_photo_req = false;
+                                if (s_photo_done_sem) xSemaphoreGive(s_photo_done_sem);
+                            }
+                            if (want_rec && s_st.recording && s_rec_queue) {
+                                uint8_t *jb = (uint8_t *)heap_caps_malloc(out_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                                if (jb) {
+                                    memcpy(jb, s_hires_out, out_len);
+                                    rec_pkt_t pkt = {.data = jb, .len = out_len};
+                                    if (xQueueSend(s_rec_queue, &pkt, 0) != pdTRUE) {
+                                        free(jb);
+                                    }
+                                }
+                            }
+                        } else if (want_photo) {
+                            ESP_LOGE(TAG, "Hi-res JPEG encode failed (%ux%u): %s",
+                                     (unsigned)enc_w, (unsigned)enc_h, esp_err_to_name(jerr));
+                            s_photo_err = ESP_FAIL;
+                            s_photo_req = false;
+                            if (s_photo_done_sem) xSemaphoreGive(s_photo_done_sem);
+                        }
+                    } else if (want_photo) {
+                        ESP_LOGE(TAG, "No PSRAM for hi-res JPEG (%ux%u)", (unsigned)enc_w, (unsigned)enc_h);
+                        s_photo_err = ESP_ERR_NO_MEM;
+                        s_photo_req = false;
+                        if (s_photo_done_sem) xSemaphoreGive(s_photo_done_sem);
+                    }
+                    if (!s_st.recording && !s_photo_req) {
+                        free_hires_jpeg_bufs();
+                    }
+                    xSemaphoreGive(s_jpg_lock);
+                }
+            }
         }
 
         ioctl(fd, VIDIOC_QBUF, &b);
@@ -996,6 +1434,8 @@ esp_err_t maix_cam_init(void)
     s_frame_lock = xSemaphoreCreateMutex();
     s_jpg_lock = xSemaphoreCreateMutex();
     s_i2c_lock = xSemaphoreCreateMutex();
+    s_rec_lock = xSemaphoreCreateMutex();
+    s_photo_done_sem = xSemaphoreCreateBinary();
     s_raw_frame = (uint16_t *)heap_caps_calloc(MAIX_CAM_W * MAIX_CAM_H, sizeof(uint16_t),
                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_raw_frame) return ESP_ERR_NO_MEM;
@@ -1277,9 +1717,10 @@ void maix_cam_publish_display_frame(const uint16_t *rgb565, uint16_t w, uint16_t
 {
     if (!rgb565 || !s_jpg_enc || !s_jpg_in || !s_jpg_out || !s_latest_jpg) return;
 
-    /* Rate-limit HW JPEG encoding to ~20 fps to leave plenty of PSRAM bandwidth for AI/LCD */
+    /* Rate-limit HW JPEG encoding (~20 fps idle, ~10 fps while filming hi-res) */
     int64_t now = esp_timer_get_time();
-    if (!s_st.recording && (now - s_last_jpg_us) < 48000) return;
+    int64_t min_gap = s_st.recording ? 100000 : 48000;
+    if ((now - s_last_jpg_us) < min_gap) return;
 
     size_t bytes = (size_t)w * h * 2;
     if (bytes > s_jpg_in_cap) return;
@@ -1301,13 +1742,6 @@ void maix_cam_publish_display_frame(const uint16_t *rgb565, uint16_t w, uint16_t
             memcpy(s_latest_jpg, s_jpg_out, out_len);
             s_latest_jpg_len = out_len;
             s_last_jpg_us = now;
-
-            if (s_st.recording && s_rec_file) {
-                /* Write simple multipart MJPEG stream file (.mjpeg) playable in VLC/FFmpeg */
-                fwrite(s_jpg_out, 1, out_len, s_rec_file);
-                s_st.rec_frames++;
-                if ((s_st.rec_frames & 15) == 0) fflush(s_rec_file);
-            }
         }
     }
     xSemaphoreGive(s_jpg_lock);
@@ -1362,13 +1796,26 @@ esp_err_t maix_cam_capture_photo(char *out_path, size_t out_path_len)
 {
     if (!s_jpg_lock || !s_latest_jpg) return ESP_ERR_INVALID_STATE;
     char path[96];
-    s_photo_idx++;
-    if (maix_hw_sd_mounted()) {
-        snprintf(path, sizeof(path), "%s/captures/img_%04lu.jpg", MAIX_SD_ROOT, (unsigned long)s_photo_idx);
-    } else {
-        snprintf(path, sizeof(path), "%s/img_%04lu.jpg", MAIX_SPIFFS_ROOT, (unsigned long)s_photo_idx);
+    next_media_path(false, path, sizeof(path));
+
+    /* Primary path: capture full native sensor resolution frame directly in cam_capture_task */
+    if (s_st.streaming && s_st.sensor_w >= 16 && s_st.sensor_h >= 8 && s_photo_done_sem) {
+        xSemaphoreTake(s_photo_done_sem, 0); /* Clear stale signal */
+        strncpy(s_photo_path_buf, path, sizeof(s_photo_path_buf) - 1);
+        s_photo_path_buf[sizeof(s_photo_path_buf) - 1] = '\0';
+        s_photo_err = ESP_ERR_TIMEOUT;
+        s_photo_req = true;
+        if (xSemaphoreTake(s_photo_done_sem, pdMS_TO_TICKS(2500)) == pdTRUE && s_photo_err == ESP_OK) {
+            if (out_path && out_path_len > 0) {
+                strncpy(out_path, s_photo_path_buf, out_path_len - 1);
+                out_path[out_path_len - 1] = '\0';
+            }
+            return ESP_OK;
+        }
+        s_photo_req = false;
     }
 
+    /* Fallback (synthetic test pattern / no sensor): save latest 320x240 JPEG */
     esp_err_t err = ESP_FAIL;
     if (xSemaphoreTake(s_jpg_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
         if (s_latest_jpg_len > 0) {
@@ -1384,7 +1831,7 @@ esp_err_t maix_cam_capture_photo(char *out_path, size_t out_path_len)
                         out_path[out_path_len - 1] = '\0';
                     }
                     err = ESP_OK;
-                    ESP_LOGI(TAG, "Saved photo %s (%u bytes)", path, (unsigned)s_latest_jpg_len);
+                    ESP_LOGI(TAG, "Saved fallback photo %s (%u bytes)", path, (unsigned)s_latest_jpg_len);
                 }
             }
         }
@@ -1395,41 +1842,105 @@ esp_err_t maix_cam_capture_photo(char *out_path, size_t out_path_len)
 
 esp_err_t maix_cam_record_toggle(char *out_path, size_t out_path_len)
 {
-    if (!s_jpg_lock) return ESP_ERR_INVALID_STATE;
-    xSemaphoreTake(s_jpg_lock, portMAX_DELAY);
+    if (!s_rec_lock || !s_jpg_lock) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_rec_lock, portMAX_DELAY);
+
+    /* Do not start/stop while a previous movie is still finalizing */
+    if (s_st.saving_movie) {
+        xSemaphoreGive(s_rec_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+
     if (s_st.recording) {
-        if (s_rec_file) {
-            fclose(s_rec_file);
-            s_rec_file = NULL;
-        }
         s_st.recording = false;
-        ESP_LOGI(TAG, "Stopped video recording (%lu frames)", (unsigned long)s_st.rec_frames);
-        xSemaphoreGive(s_jpg_lock);
+        s_st.saving_movie = true;
+        s_st.save_progress = 5;
+        snprintf(s_st.save_stage, sizeof(s_st.save_stage), "Flushing frames...");
+        if (s_rec_queue) {
+            rec_pkt_t sentinel = {.data = NULL, .len = 0};
+            xQueueSend(s_rec_queue, &sentinel, pdMS_TO_TICKS(500));
+        }
+        if (out_path && out_path_len > 0) {
+            strncpy(out_path, s_rec_path, out_path_len - 1);
+            out_path[out_path_len - 1] = '\0';
+        }
+        ESP_LOGI(TAG, "Stopping hi-res video recording (%lu frames), finalizing %s...",
+                 (unsigned long)s_st.rec_frames, s_rec_path);
+        xSemaphoreGive(s_rec_lock);
         return ESP_OK;
     }
 
-    s_vid_idx++;
-    char path[96];
-    if (maix_hw_sd_mounted()) {
-        snprintf(path, sizeof(path), "%s/recordings/vid_%04lu.mjpeg", MAIX_SD_ROOT, (unsigned long)s_vid_idx);
-    } else {
-        snprintf(path, sizeof(path), "%s/vid_%04lu.mjpeg", MAIX_SPIFFS_ROOT, (unsigned long)s_vid_idx);
-    }
-    s_rec_file = fopen(path, "wb");
+    uint16_t enc_w = (s_st.sensor_w >= 16) ? (uint16_t)(s_st.sensor_w & ~15u) : MAIX_CAM_W;
+    uint16_t enc_h = (s_st.sensor_h >= 8)  ? (uint16_t)(s_st.sensor_h & ~7u)  : MAIX_CAM_H;
+    next_media_path(true, s_rec_path, sizeof(s_rec_path));
+
+    s_rec_file = fopen(s_rec_path, "wb");
     if (!s_rec_file) {
-        xSemaphoreGive(s_jpg_lock);
+        ESP_LOGE(TAG, "Cannot open movie file: %s", s_rec_path);
+        xSemaphoreGive(s_rec_lock);
         return ESP_FAIL;
     }
-    s_st.recording = true;
+
+    /* Reserve 224-byte RIFF/AVI header to be patched upon save */
+    uint8_t init_hdr[CAM_AVI_HDR_SIZE];
+    build_avi_header(init_hdr, enc_w, enc_h, 0, 66667, 262144, 0);
+    if (fwrite(init_hdr, 1, CAM_AVI_HDR_SIZE, s_rec_file) != CAM_AVI_HDR_SIZE) {
+        fclose(s_rec_file);
+        s_rec_file = NULL;
+        remove(s_rec_path);
+        xSemaphoreGive(s_rec_lock);
+        return ESP_FAIL;
+    }
+
+    s_rec_queue = xQueueCreate(CAM_REC_QUEUE_LEN, sizeof(rec_pkt_t));
+    if (!s_rec_queue) {
+        fclose(s_rec_file);
+        s_rec_file = NULL;
+        remove(s_rec_path);
+        xSemaphoreGive(s_rec_lock);
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_rec_enc_w = enc_w;
+    s_rec_enc_h = enc_h;
+    s_rec_start_us = esp_timer_get_time();
+    s_st.rec_w = enc_w;
+    s_st.rec_h = enc_h;
     s_st.rec_frames = 0;
-    strncpy(s_st.last_file, path, sizeof(s_st.last_file) - 1);
+    s_st.save_progress = 0;
+    s_st.save_stage[0] = '\0';
+    s_st.recording = true;
+    strncpy(s_st.last_file, s_rec_path, sizeof(s_st.last_file) - 1);
+
+    if (xTaskCreatePinnedToCore(rec_writer_task, "maix_rec", 6144, NULL, 4, &s_rec_task, 1) != pdPASS) {
+        s_st.recording = false;
+        vQueueDelete(s_rec_queue);
+        s_rec_queue = NULL;
+        fclose(s_rec_file);
+        s_rec_file = NULL;
+        remove(s_rec_path);
+        xSemaphoreGive(s_rec_lock);
+        return ESP_ERR_NO_MEM;
+    }
+
     if (out_path && out_path_len > 0) {
-        strncpy(out_path, path, out_path_len - 1);
+        strncpy(out_path, s_rec_path, out_path_len - 1);
         out_path[out_path_len - 1] = '\0';
     }
-    ESP_LOGI(TAG, "Started video recording: %s", path);
-    xSemaphoreGive(s_jpg_lock);
+    ESP_LOGI(TAG, "Started hi-res video recording: %s (%ux%u)",
+             s_rec_path, (unsigned)enc_w, (unsigned)enc_h);
+    xSemaphoreGive(s_rec_lock);
     return ESP_OK;
 }
 
 bool maix_cam_is_recording(void) { return s_st.recording; }
+bool maix_cam_is_saving_movie(void) { return s_st.saving_movie; }
+
+uint8_t maix_cam_get_save_progress(char *stage_out, size_t stage_cap)
+{
+    if (stage_out && stage_cap > 0) {
+        strncpy(stage_out, s_st.save_stage, stage_cap - 1);
+        stage_out[stage_cap - 1] = '\0';
+    }
+    return s_st.save_progress;
+}
